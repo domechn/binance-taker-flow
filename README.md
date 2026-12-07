@@ -1,110 +1,113 @@
-# Binance Taker Flow (Chrome extension, Manifest V3)
+# Binance Taker Flow
 
-A floating overlay for Binance spot trade pages (`https://www.binance.com/<lang>/trade/BTC_USDT`) that shows
-**taker buy vs taker sell volume** for the **1m, 15m and 1h** windows. Candles only show total volume; this shows who was aggressive.
+**See who is really pushing the price: buyers or sellers.**
 
-For each window it shows:
+A candle tells you how much traded, but not who started the trades. A big green candle can be mostly sellers
+filling buy orders that were already waiting in the book. This Chrome extension puts a small panel on the Binance spot
+trade page that splits every trade into **aggressive buying** and **aggressive selling**, for the last 1 minute,
+15 minutes, 1 hour and the candle size you picked on the chart.
 
-- buy / sell quantity in the base asset (e.g. BTC)
-- buy / sell quote volume (price × qty, e.g. USDT)
-- buy % / sell % (by quote volume) as a green/red ratio bar
-- delta (buy − sell) for both base and quote
-- trade counts (individual trades, the same count as the kline `n` field)
+![The panel on the Binance BTC/USDT trade page](docs/screenshots/overview.png)
 
-Two modes, toggled with the **Rolling / Candle** button in the header:
+## What the numbers mean
 
-- **Candle** (default): the current open 1m / 15m / 1h candle on UTC boundaries (the same as Binance klines), plus the
-  **last closed** candle of each size.
-- **Rolling**: the last 1, 15 or 60 minutes, up to the current second.
+Every trade has two sides: someone who was **waiting** in the order book, and someone who **came in and took** that
+order. The one who came in is the *taker*. Takers show who is in a hurry.
 
-The overlay can be dragged by its header and collapsed with the `–` button. Its position, collapsed state and mode
-are saved in `chrome.storage.local`. Counting starts from live trades right away, so a window that opened before the
-data starts shows a yellow `since HH:MM:SS (collecting)` tag: its numbers are partial until the window is full.
-The line under the header shows the connection (`WS: 443 connecting… / live (443)`) and `history: off / loading x%`.
+- **Buy** (green), *taker buy*: a buyer took the cheapest ask. Someone wanted in badly enough to pay the asking price.
+- **Sell** (red), *taker sell*: a seller hit the highest bid. Someone wanted out badly enough to accept the bid.
+- **Buy % / Sell %**: each side's share of the traded value (in USDT for a USDT pair), shown as the green/red bar.
+  Above 50% buy means buyers were more aggressive than sellers in that period.
+- **Δ (delta)**: buy minus sell. A positive (green) delta means more was bought aggressively than sold.
+  It is shown in the coin (e.g. BTC) and in the quote currency (e.g. USDT).
+- **trades**: how many trades each side started.
 
-## Install (load unpacked)
+Each block covers one time window:
 
-1. Open `chrome://extensions` (Chrome 116 or newer).
-2. Turn on **Developer mode** (top right).
-3. Click **Load unpacked** and pick this folder (the one that contains `manifest.json`).
-   You can also unzip `dist/binance-taker-flow-<version>.zip` and load that folder.
-4. Open e.g. `https://www.binance.com/en/trade/BTC_USDT?type=spot`. The overlay appears at the top right.
-   Switching pairs in the page (SPA navigation) switches the overlay too.
+- **1m / 15m / 1h (open candle)**: the candle that is forming right now, with the same start times as Binance's chart
+  (UTC). Below it, **last closed** shows the candle that just finished.
+- **Chart 4h** (or 5m, 1D, ...): follows the interval you selected on the Binance chart. If you pick 1m, 15m or 1h,
+  that block gets a yellow `· chart` marker instead of a duplicate. With the line chart ("Time") the row is hidden.
+- The **Candle / Rolling** button switches to rolling windows: simply "the last 1, 15 or 60 minutes" up to now.
 
-## How buy / sell is defined
+| Candle mode (default) | Rolling mode |
+|---|---|
+| ![Candle mode](docs/screenshots/panel-candle.png) | ![Rolling mode](docs/screenshots/panel-rolling.png) |
 
-Data comes from the public `<symbol>@aggTrade` stream. Each aggregate trade has a flag `m` = "buyer is the maker":
+### Reading examples
 
-- `m = true`: the buyer was the resting order, so the **taker sold**. Counted as **sell** (red).
-- `m = false`: the seller was the resting order, so the **taker bought**. Counted as **buy** (green).
+1. **Price is flat, but 1m shows 70% buy and a big positive delta.** Buyers keep taking the asks, but someone is
+   refilling them. A large seller may be absorbing the demand. If the asks run out, price usually jumps.
+2. **Price drops sharply on a 15m candle with 80% sell.** That is a real sell-off: sellers dumped into the bids.
+   If the next candle shows sell % falling back toward 50% while the price stops dropping, the selling is drying up.
+3. **Price makes a new high, but the 1h block shows buy % below 50% and a negative delta.** The new high was not
+   driven by aggressive buyers. Moves like that often do not hold.
 
-Quantity `q` is in the base asset. Quote volume is `p × q`. These are the same definitions Binance uses for the
-kline "taker buy base/quote asset volume" fields. `scripts/live-check.js` checks the numbers against those fields.
+These are hints, not signals. Use them together with the chart and the order book.
 
-## How it works
+## Install (4 steps)
 
-- `src/background.js` (service worker) does all networking, so the page's CSP and CORS never apply.
-- WebSocket: it races `wss://stream.binance.com:443/ws/<symbol>@aggTrade` and `data-stream.binance.vision` (2 at
-  a time, 300 ms apart; the first to open wins, the other is closed), then the combined-stream paths
-  (`/stream?streams=…`), and `stream.binance.com:9443` last, because port 9443 is blocked on some networks. The last
-  host that worked is tried first next time (except 9443). Each attempt has a 3 s connect timeout, so a host that silently hangs (firewall, proxy) is skipped instead of blocking forever. After a full
-  round of failures it backs off (1 s up to 30 s). If an open socket is silent for 60 s it sends `LIST_SUBSCRIPTIONS`;
-  no reply within 15 s means the connection is dead and it reconnects. Quiet pairs answer, so they are not reconnected.
-- REST fallback: if no WebSocket is open after 4 s (or every host failed twice), it polls
-  `GET /api/v3/aggTrades?fromId=<last id + 1>&limit=1000` about once per second (faster while catching up). That works
-  through proxies that only pass HTTPS. WebSocket hosts are retried every ~60 s; when one opens, polling stops and the
-  gap is filled by id. The status in the header shows the mode: `● live` or `● live (REST)`.
-- History: by default one REST request (`GET /api/v3/aggTrades?limit=1000`, the newest 1000 trades) seeds the
-  current minute; nothing older is fetched. The **Backfill history (slow)** checkbox (off by default) pages
-  **backwards by `fromId`** in the background (2 requests in parallel) to the open of the previous 1h candle, without
-  delaying live data. REST falls back to `data-api.binance.vision`, honours `429/418` +
-  `Retry-After`, and pauses until the next minute if `X-MBX-USED-WEIGHT-1M` passes 3000 (the limit is 6000).
-- After a WebSocket (re)connect, only the gap since the last contiguous id is fetched.
-- Dedupe: aggregate ids are contiguous, so seen ids are kept as a few merged `[lo, hi]` ranges. Backfill and live
-  overlap is dropped by id.
-- Storage: a fixed ring of 7260 per-second buckets (buy/sell qty, quote, count). Memory stays constant no matter how
-  long the tab runs. The UI recomputes at most 4 times per second and skips hidden tabs.
-- Service worker sleep: an open WebSocket with traffic keeps an MV3 worker alive (Chrome 116+). If the worker is
-  still stopped, the content script's port disconnects. It reconnects within 1 s and asks for a gap fill from its last id.
+1. Get the files: download the latest `binance-taker-flow-<version>.zip` from the **Releases** page of this repository
+   and unzip it, or clone the repository.
+2. Open `chrome://extensions` in Chrome (or another Chromium browser such as Edge or Brave).
+3. Turn on **Developer mode** (switch in the top right corner).
+4. Click **Load unpacked** and select the unzipped folder (the one that contains `manifest.json`).
+
+Now open a spot trading page such as `https://www.binance.com/en/trade/BTC_USDT`. The panel appears in the top right.
+Drag it by its title bar, collapse it with `–`. It remembers where you put it.
+
+## FAQ
+
+**It says "connecting" for a long time.**
+Some networks block the port Binance uses by default (9443). The extension tries other connections on its own
+(port 443 and Binance's `data-stream.binance.vision`), usually in about a second. If WebSockets are blocked completely,
+it switches to normal web requests and shows `● live (REST)`; the numbers are still correct.
+
+**Why do the numbers start small, with a yellow "since 15:39:01 (collecting)"?**
+The panel counts trades from the moment you open the page. A window that started before that is incomplete, and the
+yellow note tells you from when it has data. After the window has fully passed (e.g. 15 minutes for 15m) the note
+disappears. "not collected" means that candle ended before the page was opened.
+If you want complete numbers right away, tick **Backfill history (slow)** at the bottom of the panel: it downloads the
+past trades (up to the current 1-day candle). Longer candles such as 1W or 1M still only count from when the page was
+opened, and say so.
+
+![Right after opening the page](docs/screenshots/panel-just-opened.png)
+
+**Which pairs work?**
+Any spot pair on binance.com (`/trade/BTC_USDT`, `/trade/ETH_BTC`, ...). Switching pairs on the page switches the
+panel too. Futures pages and other domains (such as binance.us) are not supported.
+
+**Does it need my Binance account or an API key?**
+No. It only reads Binance's public trade feed, the same one the website uses. You do not need to be logged in.
+
+**Does it send my data anywhere?**
+No. Nothing leaves your browser. The extension only connects to Binance's public market data servers, and it saves
+nothing but the panel position and your settings, locally in Chrome.
+
+**Are the numbers the same as Binance's?**
+Yes. They use the same definition as the "taker buy volume" field in Binance's own candle data. We compared closed
+candles against Binance's data and they match exactly.
 
 ## Troubleshooting
 
-When the data is not live, the header shows `connecting` in yellow and a yellow line under the header shows the
-detail, for example:
+- **No panel at all.** Make sure the address is a spot trade page (`.../trade/XXX_YYY`) and that the extension is
+  switched on in `chrome://extensions`. Reload the Binance tab after installing or updating the extension.
+- **Stuck on "connecting" with a yellow message.** The yellow line under the title tells you what is wrong:
+  - `timeout`: that server did not answer; the next one is tried automatically. Give it a few seconds.
+  - `HTTP 451 geo-blocked`: Binance does not serve your region (for example the US). You need a network that
+    Binance.com allows.
+  - `network error`: your network, proxy or firewall does not let the connection through. Try another network or
+    turn the VPN/proxy off and on.
+- **All values are 0.** Very quiet pairs may have no trades for a while. Check that the order book on the page moves.
+- **Something else.** Open `chrome://extensions`, find **Binance Taker Flow**, click **service worker** and open the
+  **Console** tab. Every step is logged with the prefix `[taker-flow]`. Please include those lines when you open an
+  issue.
 
-- `connecting 443 combined, vision combined… (vision timeout)`: that WebSocket host did not open within 3 s; the
-  next ones are being tried. If only `stream.binance.com:9443` hangs on your network, that is expected and harmless.
-- `all ws hosts failed (last: …) → retry in 2s`: the connection was refused or dropped everywhere.
-- `rest HTTP 451 geo-blocked (api.binance.com)`: Binance refuses this region (the US, for example). The other REST host
-  is tried; if both say 451 you need a network that Binance serves.
-- `rest api.binance.com network error` / `timeout`: HTTPS to Binance does not get through either (proxy, DNS, firewall).
+## For developers
 
-If it says `● live (REST)`, the numbers are correct but WebSockets are blocked on your network; it switches back to
-`● live` by itself when a WebSocket host works.
+Architecture, tests and how buy/sell is classified from the raw data are described in
+[docs/DEVELOPING.md](docs/DEVELOPING.md).
 
-Full logs: open `chrome://extensions`, find **Binance Taker Flow**, click the **service worker** link (next to
-"Inspect views"), and open the **Console** tab. Every connection attempt, timeout, HTTP error and mode switch is logged
-with the prefix `[taker-flow]`. If the link says "service worker (inactive)", reload the Binance tab first.
+## License
 
-## Development
-
-```sh
-timeout 120 node --test test/*.test.js  # unit tests: core.js logic + feed.js with a fake WebSocket and fake fetch
-node scripts/live-check.js btcusdt 30  # live: WS for 30 s, then cross-check vs REST aggTrades and klines
-node scripts/live-check.js btcusdt 150 --block-ws  # same, but every WebSocket hangs: numbers come from REST polling
-node scripts/make-icons.js           # regenerate icons/*.png
-./build.sh                           # tests + dist/binance-taker-flow-<version>.zip
-```
-
-Files: `manifest.json`, `src/core.js` (pure logic, shared with tests), `src/feed.js` (WS + REST, shared with the
-live check), `src/background.js`, `src/content.js` (overlay in a shadow DOM), `icons/`.
-
-## Limits
-
-- Spot only (`/trade/BASE_QUOTE`). Futures pages are ignored.
-- REST polling costs about 240 of the 6000 request weight per minute per tab. Many tabs on the same IP, all polling,
-  could reach the limit; the feed then pauses until Binance allows it again.
-- While only REST polling runs there is no open WebSocket to keep the service worker alive, so Chrome may stop it.
-  The tab then reconnects within 1 s and the gap is fetched by id (not tested over hours).
-- If the browser sleeps for more than about 2 hours, data older than the backfill range is not refetched. It is
-  outside every window anyway.
+[MIT](LICENSE)

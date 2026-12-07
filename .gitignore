@@ -1,2 +1,8 @@
-dist/
 node_modules/
+dist/
+*.zip
+# local agent/run files, never published
+BRIEF*.md
+run*.sh
+run*.status
+claude-run*

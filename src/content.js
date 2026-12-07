@@ -32,7 +32,8 @@
     .w:last-child{border-bottom:0}
     .w.hl{box-shadow:inset 2px 0 0 #f0b90b;padding-left:6px;margin-left:-8px;padding-right:0}
     .w.chart{border-top:1px solid #2b3139}
-    .wh{display:flex;justify-content:space-between;font-weight:600;margin-bottom:2px}
+    .wh{display:flex;justify-content:space-between;gap:6px;font-weight:600;margin-bottom:2px}
+    .wh>span:last-child{white-space:nowrap}
     .tag{color:#f0b90b;font-weight:400}
     .fill{color:#f0b90b;font-weight:400;font-size:10px}
     .bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:#2b3139;margin:2px 0 3px}
