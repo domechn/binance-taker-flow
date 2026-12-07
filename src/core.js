@@ -51,8 +51,13 @@
   const FIELDS = ['buyQty', 'sellQty', 'buyQuote', 'sellQuote', 'buyCount', 'sellCount'];
 
   // Fixed ring of n buckets (bucket = epoch second or minute); memory is constant however long it runs.
+  // Each bucket also keeps the price of its lowest and highest aggregate id (first / last trade): trades can
+  // arrive out of order (backfill pages run backwards), ids cannot.
   class Ring {
-    constructor(n) { this.n = n; this.stamp = new Float64Array(n).fill(-1); this.v = FIELDS.map(() => new Float64Array(n)); }
+    constructor(n) {
+      this.n = n; this.stamp = new Float64Array(n).fill(-1); this.v = FIELDS.map(() => new Float64Array(n));
+      this.fid = new Float64Array(n); this.fp = new Float64Array(n); this.lid = new Float64Array(n); this.lp = new Float64Array(n);
+    }
     // Slot for bucket b (a stale slot is reset), or -1 if the slot already holds newer data.
     slot(b) {
       const i = b % this.n;
@@ -60,13 +65,17 @@
         if (this.stamp[i] > b) return -1;
         this.stamp[i] = b;
         for (const a of this.v) a[i] = 0;
+        this.fid[i] = Infinity; this.lid[i] = -Infinity;
       }
       return i;
     }
     addTo(o, fromB, toB) {
       for (let b = Math.max(fromB, toB - this.n + 1); b <= toB; b++) {
         const i = b % this.n;
-        if (this.stamp[i] === b) for (let k = 0; k < FIELDS.length; k++) o[FIELDS[k]] += this.v[k][i];
+        if (this.stamp[i] !== b) continue;
+        for (let k = 0; k < FIELDS.length; k++) o[FIELDS[k]] += this.v[k][i];
+        if (this.fid[i] < o.openId) { o.openId = this.fid[i]; o.open = this.fp[i]; }
+        if (this.lid[i] > o.closeId) { o.closeId = this.lid[i]; o.close = this.lp[i]; }
       }
     }
   }
@@ -88,13 +97,17 @@
       for (const [r, i] of [[this.sec, si], [this.min, mi]]) {
         if (i < 0) continue; // older than the 2 h second ring: minute ring only
         r.v[side][i] += qty; r.v[2 + side][i] += price * qty; r.v[4 + side][i] += trades;
+        if (id < r.fid[i]) { r.fid[i] = id; r.fp[i] = price; }
+        if (id > r.lid[i]) { r.lid[i] = id; r.lp[i] = price; }
       }
       return true;
     }
     // Inclusive range of epoch seconds. Spans longer than the second ring use minute buckets for the old part
     // (fromSec is then rounded down to its minute; long windows are kline-aligned, so that is exact).
+    // open / close: price of the first / last trade in the range (null if none), change: close vs open in %.
     sum(fromSec, toSec) {
-      const o = { buyQty: 0, sellQty: 0, buyQuote: 0, sellQuote: 0, buyCount: 0, sellCount: 0 };
+      const o = { buyQty: 0, sellQty: 0, buyQuote: 0, sellQuote: 0, buyCount: 0, sellCount: 0,
+        open: null, close: null, openId: Infinity, closeId: -Infinity };
       const secFrom = toSec - this.sec.n + 61;
       if (fromSec >= secFrom) this.sec.addTo(o, fromSec, toSec);
       else {
@@ -107,6 +120,7 @@
       const tot = o.buyQuote + o.sellQuote;
       o.buyPct = tot > 0 ? (o.buyQuote / tot) * 100 : 50;
       o.sellPct = tot > 0 ? 100 - o.buyPct : 50;
+      o.change = o.open ? ((o.close - o.open) / o.open) * 100 : null;
       return o;
     }
   }

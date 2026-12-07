@@ -21,6 +21,11 @@ order. The one who came in is the *taker*. Takers show who is in a hurry.
 - **Δ (delta)**: buy minus sell. A positive (green) delta means more was bought aggressively than sold.
   It is shown in the coin (e.g. BTC) and in the quote currency (e.g. USDT).
 - **trades**: how many trades each side started.
+- **open → last** and **% change**: the price of the first trade in the window and the latest price, with the change
+  in percent (green up, red down). For a closed candle it is **open → close**, the same prices as Binance's candle.
+  In Rolling mode the line says **first → last**: the first trade of the last 1, 15 or 60 minutes.
+  A yellow **open≈** means the panel was opened after that candle started, so it did not see the real opening trade;
+  the price shown is the first one it saw (the same moment as the yellow "since" note).
 
 Each block covers one time window:
 
@@ -42,6 +47,10 @@ Each block covers one time window:
    If the next candle shows sell % falling back toward 50% while the price stops dropping, the selling is drying up.
 3. **Price makes a new high, but the 1h block shows buy % below 50% and a negative delta.** The new high was not
    driven by aggressive buyers. Moves like that often do not hold.
+4. **Sellers are heavy, but the price is up.** The 15m block shows 65% sell and a negative delta, yet
+   open → last is +0.4%. Sellers kept hitting the bids and the price still climbed: the selling is being absorbed by
+   patient buyers with limit orders. That is usually a sign of strength. The opposite, buyers heavy but price down,
+   means the buying is being absorbed by sellers.
 
 These are hints, not signals. Use them together with the chart and the order book.
 
@@ -65,7 +74,8 @@ it switches to normal web requests and shows `● live (REST)`; the numbers are 
 
 **Why do the numbers start small, with a yellow "since 15:39:01 (collecting)"?**
 The panel counts trades from the moment you open the page. A window that started before that is incomplete, and the
-yellow note tells you from when it has data. After the window has fully passed (e.g. 15 minutes for 15m) the note
+yellow note tells you from when it has data. For the same reason its start price is marked **open≈**: it is the first
+price the panel saw, not the candle's real open. After the window has fully passed (e.g. 15 minutes for 15m) the note
 disappears. "not collected" means that candle ended before the page was opened.
 If you want complete numbers right away, tick **Backfill history (slow)** at the bottom of the panel: it downloads the
 past trades (up to the current 1-day candle). Longer candles such as 1W or 1M still only count from when the page was

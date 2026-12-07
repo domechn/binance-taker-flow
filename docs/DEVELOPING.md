@@ -42,7 +42,9 @@ volume" fields; `scripts/live-check.js` checks that against live data.
   honours `429/418` + `Retry-After`, and pauses until the next minute if `X-MBX-USED-WEIGHT-1M` passes 3000.
 - Dedupe: aggregate ids are contiguous, so seen ids are kept as a few merged `[lo, hi]` ranges.
 - Storage: a fixed ring of 7260 per-second buckets (~2 h) plus 44700 per-minute buckets (~31 days, for 1W / 1M chart
-  candles), about 3 MB per tab whatever the run time. The UI recomputes at most 4 times per second and skips hidden
+  candles), about 4.5 MB per tab whatever the run time. Each bucket also keeps the price of its lowest and highest
+  aggregate id, so a window's open / last price is right even though backfill pages arrive newest first. The open is
+  only exact when the window starts after the coverage start; the UI then drops the `≈`. The UI recomputes at most 4 times per second and skips hidden
   tabs.
 - Chart interval: read from `localStorage.chart_spot` (`state.interval`, written by the Binance page), with the active
   toolbar button as fallback, polled every second. Kline boundaries follow Binance: epoch-aligned up to 1d, 3d

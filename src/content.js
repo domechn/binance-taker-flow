@@ -27,7 +27,7 @@
     button:hover,button:focus-visible{background:#474d57;outline:none}
     .collapsed .bd,.collapsed .sl,.collapsed .ft{display:none}
     .collapsed .hd{border-bottom:0}
-    .bd{padding:4px 8px 6px}
+    .bd{padding:4px 8px 6px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#474d57 transparent}
     .w{padding:4px 0;border-bottom:1px solid #22272d}
     .w:last-child{border-bottom:0}
     .w.hl{box-shadow:inset 2px 0 0 #f0b90b;padding-left:6px;margin-left:-8px;padding-right:0}
@@ -36,6 +36,9 @@
     .wh>span:last-child{white-space:nowrap}
     .tag{color:#f0b90b;font-weight:400}
     .fill{color:#f0b90b;font-weight:400;font-size:10px}
+    .px{display:flex;justify-content:space-between;gap:6px;white-space:nowrap;color:#b7bdc6}
+    .px>span:first-child{overflow:hidden;text-overflow:ellipsis}
+    .px i{font-style:normal;color:#848e9c}.px i.fill{color:#f0b90b}
     .bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:#2b3139;margin:2px 0 3px}
     .bar .b{background:#0ecb81}.bar .s{background:#f6465d}
     table{width:100%;border-collapse:collapse}
@@ -64,6 +67,16 @@
   const sc = (v) => (v > 0 ? 'g' : v < 0 ? 'r' : '');
   const esc = (v) => String(v).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
   const hms = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
+  const fpx = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 8 });
+  const pct = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(Math.abs(v) < 1 ? 3 : 2) + '%';
+  // Start price -> end price and % change. The start is only the real first trade if we saw the whole window;
+  // otherwise it is the first price since the page was opened (same rule as the "since" note).
+  function prices(o, w, closed) {
+    if (o.open == null) return '<div class="px"><span><i>price</i> —</span></div>';
+    const first = w.aligned ? 'open' : 'first', approx = w.from * 1000 < coverFrom;
+    const lbl = approx ? `<i class="fill" title="Approximate: first price seen since ${hms(coverFrom)}, the real ${first} was before the page was opened">${first}≈</i>` : `<i>${first}</i>`;
+    return `<div class="px"><span>${lbl} ${fpx.format(o.open)} → <i>${closed ? 'close' : 'last'}</i> ${fpx.format(o.close)}</span><span class="${sc(o.change)}">${pct(o.change)}</span></div>`;
+  }
   const bar = (o) => `<div class="bar"><div class="b" style="width:${o.buyPct.toFixed(2)}%"></div><div class="s" style="width:${o.sellPct.toFixed(2)}%"></div></div>`;
   // Coverage label: numbers are complete only if we have every trade since the window opened.
   function coverage(w, closed) {
@@ -87,6 +100,7 @@
     ui.x = Math.max(0, Math.min(ui.x, innerWidth - w));
     ui.y = Math.max(0, Math.min(ui.y, innerHeight - Math.min(h, 30)));
     host.style.transform = `translate(${ui.x}px,${ui.y}px)`;
+    bd.style.maxHeight = Math.max(150, innerHeight - ui.y - 75) + 'px'; // scroll instead of running off short screens (75 ≈ title + status + footer)
   }
   const save = () => chrome.storage.local.set({ [KEY]: ui }).catch(() => {});
 
@@ -124,7 +138,7 @@
       const o = agg.sum(w.from, w.to);
       const name = `${w.label}${w.aligned ? ' (open candle)' : ''}${w.hl ? ' <span class="tag">· chart</span>' : ''}`;
       let s = `<div class="w${w.hl ? ' hl' : ''}${w.chart ? ' chart' : ''}"><div class="wh"><span>${name}${coverage(w, false)}</span>
-        <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${bar(o)}
+        <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${prices(o, w, false)}${bar(o)}
         <table><tr><td></td><th class="g">Buy</th><th class="r">Sell</th><th>Δ</th></tr>
         <tr><td>${base}</td><td class="g">${fq.format(o.buyQty)}</td><td class="r">${fq.format(o.sellQty)}</td><td class="${sc(o.deltaQty)}">${fd(fq, o.deltaQty)}</td></tr>
         <tr><td>${quote}</td><td class="g">${fv.format(o.buyQuote)}</td><td class="r">${fv.format(o.sellQuote)}</td><td class="${sc(o.deltaQuote)}">${fd(fv, o.deltaQuote)}</td></tr>
@@ -132,7 +146,7 @@
       if (w.prev) {
         const p = agg.sum(w.prev.from, w.prev.to);
         s += `<div class="prev"><div class="wh"><span>last closed ${w.chart ? w.label.slice(6) : w.label}${coverage(w.prev, true)}</span>
-          <span><span class="g">${p.buyPct.toFixed(1)}%</span> / <span class="r">${p.sellPct.toFixed(1)}%</span></span></div>${bar(p)}
+          <span><span class="g">${p.buyPct.toFixed(1)}%</span> / <span class="r">${p.sellPct.toFixed(1)}%</span></span></div>${prices(p, { ...w.prev, aligned: true }, true)}${bar(p)}
           <table><tr><td>${base}</td><td class="g">${fq.format(p.buyQty)}</td><td class="r">${fq.format(p.sellQty)}</td><td class="${sc(p.deltaQty)}">${fd(fq, p.deltaQty)}</td></tr>
           <tr><td>${quote}</td><td class="g">${fv.format(p.buyQuote)}</td><td class="r">${fv.format(p.sellQuote)}</td><td class="${sc(p.deltaQuote)}">${fd(fv, p.deltaQuote)}</td></tr></table></div>`;
       }

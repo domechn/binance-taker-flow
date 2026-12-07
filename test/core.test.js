@@ -170,3 +170,28 @@ test('backfillStart covers rolling 1h and the previous 1h candle', () => {
   assert.ok(new C.Aggregator().sec.n * 1000 >= now - C.backfillStart(now)); // second ring holds the whole 1h backfill
   assert.ok(new C.Aggregator().min.n * 60000 >= 31 * 86400000); // minute ring holds a whole 1M candle
 });
+
+test('Aggregator: open / close price of a range by aggregate id, also out of order and across rings', () => {
+  const a = new C.Aggregator();
+  const t0 = Date.UTC(2026, 11, 7, 8), s0 = t0 / 1000;
+  assert.deepEqual([a.sum(s0, s0 + 59).open, a.sum(s0, s0 + 59).change], [null, null]); // no trades
+  a.add(20, t0 + 30_000, 102, 1, false); // live trades arrive first...
+  a.add(21, t0 + 30_500, 103, 1, true);
+  a.add(11, t0 + 5_000, 101, 1, true); // ...then the backfill, newest page first
+  a.add(10, t0 + 5_000, 100, 1, false); // same second, lower id: this is the open
+  let o = a.sum(s0, s0 + 59);
+  assert.deepEqual([o.open, o.close], [100, 103]);
+  assert.ok(Math.abs(o.change - 3) < 1e-9);
+  o = a.sum(s0 + 10, s0 + 59); // rolling window that starts after the first trades
+  assert.deepEqual([o.open, o.close], [102, 103]);
+  // 3h later: the old part of a 4h candle comes from minute buckets, the recent part from second buckets
+  a.add(30, t0 + 3 * 3600_000, 90, 1, true);
+  o = a.sum(s0, s0 + 3 * 3600);
+  assert.deepEqual([o.open, o.close], [100, 90]);
+  assert.ok(Math.abs(o.change + 10) < 1e-9);
+  // stale slot reuse resets the bucket's first/last
+  const b = new C.Aggregator(100, 5);
+  b.add(1, 0, 50, 1, false);
+  b.add(2, 100_000, 60, 1, false); // reuses second slot 0
+  assert.deepEqual([b.sum(100, 100).open, b.sum(100, 100).close], [60, 60]);
+});
