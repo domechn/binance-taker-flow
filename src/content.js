@@ -17,7 +17,9 @@
       border:1px solid #2b3139;border-radius:6px;box-shadow:0 6px 24px rgba(0,0,0,.5);width:300px;user-select:none;font-variant-numeric:tabular-nums}
     .hd{display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:move;border-bottom:1px solid #2b3139;touch-action:none}
     .title{font-weight:600;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .st{color:#848e9c;font-size:10px;white-space:nowrap}
+    .st{color:#848e9c;font-size:10px;white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis}
+    .diag{color:#f0b90b;font-size:10px;padding:3px 8px;border-bottom:1px solid #2b3139;word-break:break-word}
+    .diag:empty,.collapsed .diag{display:none}
     .st.bad{color:#f0b90b}
     button{font:inherit;color:#eaecef;background:#2b3139;border:0;border-radius:3px;padding:1px 6px;cursor:pointer}
     button:hover,button:focus-visible{background:#474d57;outline:none}
@@ -40,9 +42,9 @@
   </style>
   <div class="box"><div class="hd"><span class="title"></span><span class="st"></span>
     <button class="mode" title="Toggle rolling / candle-aligned windows"></button>
-    <button class="col" aria-label="Collapse or expand"></button></div><div class="bd"></div></div>`;
+    <button class="col" aria-label="Collapse or expand"></button></div><div class="diag" role="status"></div><div class="bd"></div></div>`;
   const $ = (s) => root.querySelector(s);
-  const box = $('.box'), hd = $('.hd'), bd = $('.bd'), titleEl = $('.title'), stEl = $('.st'), modeBtn = $('.mode'), colBtn = $('.col');
+  const box = $('.box'), hd = $('.hd'), bd = $('.bd'), titleEl = $('.title'), stEl = $('.st'), modeBtn = $('.mode'), colBtn = $('.col'), diagEl = $('.diag');
 
   const fqPlain = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 });
   const fqBig = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
@@ -85,8 +87,11 @@
 
   function render() {
     if (!cur) return;
-    stEl.textContent = status;
-    stEl.classList.toggle('bad', status !== 'live');
+    const ok = status.startsWith('live'); // "live (ws)" / "live (rest poll)", maybe with " · <rest warning>"
+    stEl.textContent = ok ? status.split(' · ')[0] : 'connecting';
+    stEl.title = status;
+    stEl.classList.toggle('bad', !ok || status.includes(' · '));
+    diagEl.textContent = ok && !status.includes(' · ') ? '' : status; // full detail: host tried, last error
     if (ui.collapsed || document.hidden) return;
     const { base, quote } = cur;
     const html = C.windowRanges(Date.now() + clockOffset, ui.mode).map((w) => {

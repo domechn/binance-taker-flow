@@ -1,10 +1,15 @@
 // Live verification against Binance using the extension's own feed.js + core.js.
-// usage: node scripts/live-check.js [symbol=btcusdt] [seconds=30]
+// usage: node scripts/live-check.js [symbol=btcusdt] [seconds=30] [--block-ws]
+// --block-ws: every WebSocket hangs (never opens), so the numbers must come from the REST poll fallback.
 const C = require('../src/core.js');
 const F = require('../src/feed.js');
 
-const symbol = (process.argv[2] || 'btcusdt').toLowerCase();
-const seconds = +(process.argv[3] || 30);
+const blockWs = process.argv.includes('--block-ws');
+const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
+const symbol = (args[0] || 'btcusdt').toLowerCase();
+const seconds = +(args[1] || 30);
+const t0 = Date.now();
+const statuses = new Set();
 const S = symbol.toUpperCase();
 const agg = new C.Aggregator();
 const liveTimes = [];
@@ -13,19 +18,20 @@ let coverFrom = Infinity, wsUrl = null, live = 0, backfilled = 0;
 class LoggingWS extends WebSocket {
   constructor(url) { super(url); wsUrl = url; console.log('ws connect', url); }
 }
+class BlackHoleWS { constructor(url) { console.log('ws connect (black hole)', url); } close() {} }
 
 const feed = F.createFeed({
   symbol,
   backfillFrom: C.backfillStart,
-  WS: LoggingWS,
+  WS: blockWs ? BlackHoleWS : LoggingWS,
   onTrades: (ts, E) => {
     for (const t of ts) {
       if (!agg.add(...t)) continue;
-      if (E) { live++; liveTimes.push(t[1]); } else backfilled++;
+      if (E || t[1] >= t0) { live++; liveTimes.push(t[1]); } else backfilled++; // traded after start = live (ws or rest poll)
     }
   },
   onCoverage: (from) => { coverFrom = Math.min(coverFrom, from); },
-  onStatus: (s) => console.log('status:', s),
+  onStatus: (s) => { statuses.add(s); console.log('status:', s); },
 });
 
 const fmt = (o) => `buy ${o.buyQty.toFixed(5)} / sell ${o.sellQty.toFixed(5)} ${S}  quote buy ${o.buyQuote.toFixed(2)} / sell ${o.sellQuote.toFixed(2)}  ` +
@@ -87,6 +93,8 @@ setTimeout(async () => {
   feed.close();
   console.log(`\nws url used: ${wsUrl}; live trades ${live}, backfilled trades ${backfilled}, id ranges ${JSON.stringify(agg.ids.r)}`);
   if (!live) { console.log('FAIL no live trades received'); failed++; }
+  const want = blockWs ? 'live (rest poll)' : 'live (ws)';
+  check(`status reached "${want}"`, [...statuses].some((s) => s.startsWith(want)), [...statuses].join(' | '));
   if (coverFrom > C.backfillStart(Date.now())) { console.log('FAIL backfill did not complete (covered from ' + coverFrom + ')'); failed++; }
   try { await crossCheck(); } catch (e) { console.log('FAIL cross-check error', e.message); failed++; }
   console.log(failed ? `\n${failed} check(s) FAILED` : '\nALL CHECKS PASSED');

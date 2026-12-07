@@ -41,15 +41,22 @@ kline "taker buy base/quote asset volume" fields. `scripts/live-check.js` checks
 
 ## How it works
 
-- `src/background.js` (service worker) does all networking, so the page's CSP and CORS never apply. It uses
-  `wss://stream.binance.com:9443/ws/<symbol>@aggTrade`, then falls back to `stream.binance.com:443` and
-  `data-stream.binance.vision`. It reconnects with exponential backoff (1 s up to 30 s).
-- Backfill: on connect it reads the newest aggregate id (`GET /api/v3/aggTrades?limit=1`) and pages **backwards by
+- `src/background.js` (service worker) does all networking, so the page's CSP and CORS never apply.
+- WebSocket: it tries `wss://stream.binance.com:9443/ws/<symbol>@aggTrade`, then `stream.binance.com:443`,
+  `data-stream.binance.vision`, and the combined-stream paths (`/stream?streams=…`) on both. Each attempt has a 5 s
+  connect timeout, so a host that silently hangs (firewall, proxy) is skipped instead of blocking forever. After a full
+  round of failures it backs off (1 s up to 30 s). If an open socket is silent for 60 s it sends `LIST_SUBSCRIPTIONS`;
+  no reply within 15 s means the connection is dead and it reconnects. Quiet pairs answer, so they are not reconnected.
+- REST fallback: if no WebSocket works for 15 s (or every host failed twice), it polls
+  `GET /api/v3/aggTrades?fromId=<last id + 1>&limit=1000` about once per second (faster while catching up). That works
+  through proxies that only pass HTTPS. WebSocket hosts are retried every ~60 s; when one opens, polling stops and the
+  gap is filled by id. The status in the header shows the mode: `live (ws)` or `live (rest poll)`.
+- Backfill: as soon as the feed starts (it does not wait for the WebSocket) it reads the newest aggregate id (`GET /api/v3/aggTrades?limit=1`) and pages **backwards by
   `fromId`** (1000 per request, 4 requests in parallel) until it reaches the open of the previous 1h candle
   (60 to 120 minutes back). That fills the rolling 1h window and the last closed 1h candle. Newest-first means the 1m window
   is filled after the first round of requests. It falls back to `data-api.binance.vision`, honours `429/418` +
   `Retry-After`, and pauses until the next minute if `X-MBX-USED-WEIGHT-1M` passes 3000 (the limit is 6000).
-- After a WebSocket reconnect, only the gap since the last received id is fetched.
+- After a WebSocket (re)connect, only the gap since the last contiguous id is fetched.
 - Dedupe: aggregate ids are contiguous, so seen ids are kept as a few merged `[lo, hi]` ranges. Backfill and live
   overlap is dropped by id.
 - Storage: a fixed ring of 7260 per-second buckets (buy/sell qty, quote, count). Memory stays constant no matter how
@@ -57,11 +64,30 @@ kline "taker buy base/quote asset volume" fields. `scripts/live-check.js` checks
 - Service worker sleep: an open WebSocket with traffic keeps an MV3 worker alive (Chrome 116+). If the worker is
   still stopped, the content script's port disconnects. It reconnects within 1 s and asks for a gap fill from its last id.
 
+## Troubleshooting
+
+When the data is not live, the header shows `connecting` in yellow and a yellow line under the header shows the
+detail, for example:
+
+- `ws 9443 timeout → trying 443`: that WebSocket host did not open within 5 s; the next one is being tried.
+- `ws vision closed (code 1006) → retry 9443 in 2s`: the connection was refused or dropped.
+- `rest HTTP 451 geo-blocked (api.binance.com)`: Binance refuses this region (the US, for example). The other REST host
+  is tried; if both say 451 you need a network that Binance serves.
+- `rest api.binance.com network error` / `timeout`: HTTPS to Binance does not get through either (proxy, DNS, firewall).
+
+If it says `live (rest poll)`, the numbers are correct but WebSockets are blocked on your network; it switches back to
+`live (ws)` by itself when a WebSocket host works.
+
+Full logs: open `chrome://extensions`, find **Binance Taker Flow**, click the **service worker** link (next to
+"Inspect views"), and open the **Console** tab. Every connection attempt, timeout, HTTP error and mode switch is logged
+with the prefix `[taker-flow]`. If the link says "service worker (inactive)", reload the Binance tab first.
+
 ## Development
 
 ```sh
-node --test                          # unit tests for src/core.js (bucketing, windows, boundaries, dedupe, classification)
+node --test                          # unit tests: core.js logic + feed.js with a fake WebSocket and fake fetch
 node scripts/live-check.js btcusdt 30  # live: WS + backfill for 30 s, then cross-check vs REST aggTrades and klines
+node scripts/live-check.js btcusdt 150 --block-ws  # same, but every WebSocket hangs: numbers come from REST polling
 node scripts/make-icons.js           # regenerate icons/*.png
 ./build.sh                           # tests + dist/binance-taker-flow-<version>.zip
 ```
@@ -72,7 +98,9 @@ live check), `src/background.js`, `src/content.js` (overlay in a shadow DOM), `i
 ## Limits
 
 - Spot only (`/trade/BASE_QUOTE`). Futures pages are ignored.
-- A half-open WebSocket that never closes is not detected. Very quiet pairs can legitimately go minutes without trades,
-  so there is no inactivity timeout.
+- REST polling costs about 240 of the 6000 request weight per minute per tab. Many tabs on the same IP, all polling,
+  could reach the limit; the feed then pauses until Binance allows it again.
+- While only REST polling runs there is no open WebSocket to keep the service worker alive, so Chrome may stop it.
+  The tab then reconnects within 1 s and the gap is fetched by id (not tested over hours).
 - If the browser sleeps for more than about 2 hours, data older than the backfill range is not refetched. It is
   outside every window anyway.
