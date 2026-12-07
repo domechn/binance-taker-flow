@@ -3,12 +3,14 @@
   'use strict';
   const C = globalThis.TakerFlowCore;
   const KEY = 'takerFlowUi';
-  const ui = { x: null, y: 90, collapsed: false, mode: 'rolling' };
+  // modeSet: the user toggled the mode themselves; only then a saved mode beats the Candle default.
+  const ui = { x: null, y: 90, collapsed: false, mode: 'aligned', modeSet: false, deep: false };
 
-  let cur = null, agg = null, port = null, coverFrom = Infinity, status = '', clockOffset = 0, retry = null;
+  let cur = null, agg = null, port = null, coverFrom = Infinity, st = null, clockOffset = 0, retry = null, chart = null;
 
   // ---------- DOM (shadow root keeps page CSS out and ours in) ----------
   const host = document.createElement('div');
+  host.dataset.takerFlow = '';
   host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;top:0;left:0;';
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = `<style>
@@ -17,18 +19,21 @@
       border:1px solid #2b3139;border-radius:6px;box-shadow:0 6px 24px rgba(0,0,0,.5);width:300px;user-select:none;font-variant-numeric:tabular-nums}
     .hd{display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:move;border-bottom:1px solid #2b3139;touch-action:none}
     .title{font-weight:600;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .st{color:#848e9c;font-size:10px;white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis}
-    .diag{color:#f0b90b;font-size:10px;padding:3px 8px;border-bottom:1px solid #2b3139;word-break:break-word}
-    .diag:empty,.collapsed .diag{display:none}
+    .st{color:#0ecb81;font-size:10px;white-space:nowrap}
     .st.bad{color:#f0b90b}
+    .sl{color:#848e9c;font-size:10px;padding:3px 8px;border-bottom:1px solid #2b3139;word-break:break-word}
+    .sl .warn{color:#f0b90b}
     button{font:inherit;color:#eaecef;background:#2b3139;border:0;border-radius:3px;padding:1px 6px;cursor:pointer}
     button:hover,button:focus-visible{background:#474d57;outline:none}
-    .collapsed .bd{display:none}
+    .collapsed .bd,.collapsed .sl,.collapsed .ft{display:none}
     .collapsed .hd{border-bottom:0}
     .bd{padding:4px 8px 6px}
     .w{padding:4px 0;border-bottom:1px solid #22272d}
     .w:last-child{border-bottom:0}
+    .w.hl{box-shadow:inset 2px 0 0 #f0b90b;padding-left:6px;margin-left:-8px;padding-right:0}
+    .w.chart{border-top:1px solid #2b3139}
     .wh{display:flex;justify-content:space-between;font-weight:600;margin-bottom:2px}
+    .tag{color:#f0b90b;font-weight:400}
     .fill{color:#f0b90b;font-weight:400;font-size:10px}
     .bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:#2b3139;margin:2px 0 3px}
     .bar .b{background:#0ecb81}.bar .s{background:#f6465d}
@@ -39,12 +44,16 @@
     .g{color:#0ecb81}.r{color:#f6465d}
     .prev{margin-top:3px;padding-top:3px;border-top:1px dashed #2b3139;color:#b7bdc6}
     .prev .bar{height:4px}
+    .ft{padding:4px 8px;border-top:1px solid #2b3139;color:#848e9c;font-size:10px}
+    .ft label{display:flex;align-items:center;gap:4px;cursor:pointer}
+    .ft input{margin:0;accent-color:#f0b90b}
   </style>
-  <div class="box"><div class="hd"><span class="title"></span><span class="st"></span>
-    <button class="mode" title="Toggle rolling / candle-aligned windows"></button>
-    <button class="col" aria-label="Collapse or expand"></button></div><div class="diag" role="status"></div><div class="bd"></div></div>`;
+  <div class="box"><div class="hd"><span class="title"></span><span class="st" role="status"></span>
+    <button class="mode" title="Toggle candle-aligned / rolling windows"></button>
+    <button class="col" aria-label="Collapse or expand"></button></div><div class="sl"></div><div class="bd"></div>
+    <div class="ft"><label title="Fetch past trades so windows are complete right away. Slow and uses many API requests."><input type="checkbox" class="deep"> Backfill history (slow)</label></div></div>`;
   const $ = (s) => root.querySelector(s);
-  const box = $('.box'), hd = $('.hd'), bd = $('.bd'), titleEl = $('.title'), stEl = $('.st'), modeBtn = $('.mode'), colBtn = $('.col'), diagEl = $('.diag');
+  const box = $('.box'), hd = $('.hd'), bd = $('.bd'), titleEl = $('.title'), stEl = $('.st'), modeBtn = $('.mode'), colBtn = $('.col'), slEl = $('.sl'), deepBox = $('.deep');
 
   const fqPlain = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 });
   const fqBig = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
@@ -52,14 +61,23 @@
   const fv = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
   const fd = (f, v) => (v > 0 ? '+' : v < 0 ? '−' : '') + f.format(Math.abs(v));
   const sc = (v) => (v > 0 ? 'g' : v < 0 ? 'r' : '');
+  const esc = (v) => String(v).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const hms = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
   const bar = (o) => `<div class="bar"><div class="b" style="width:${o.buyPct.toFixed(2)}%"></div><div class="s" style="width:${o.sellPct.toFixed(2)}%"></div></div>`;
-  const filling = (fromSec) => (fromSec * 1000 < coverFrom ? ' <span class="fill">backfilling…</span>' : '');
+  // Coverage label: numbers are complete only if we have every trade since the window opened.
+  function coverage(w, closed) {
+    if (w.from * 1000 >= coverFrom) return '';
+    const t = coverFrom === Infinity ? 'waiting for data' : coverFrom > w.to * 1000 ? 'not collected'
+      : closed ? `partial, since ${hms(coverFrom)}` : `since ${hms(coverFrom)} (collecting)`;
+    return ` <span class="fill">${t}</span>`;
+  }
 
   function applyUi() {
     box.classList.toggle('collapsed', ui.collapsed);
     colBtn.textContent = ui.collapsed ? '+' : '–';
     colBtn.setAttribute('aria-expanded', String(!ui.collapsed));
     modeBtn.textContent = ui.mode === 'aligned' ? 'Candle' : 'Rolling';
+    deepBox.checked = ui.deep;
     place();
   }
   function place() {
@@ -71,8 +89,9 @@
   }
   const save = () => chrome.storage.local.set({ [KEY]: ui }).catch(() => {});
 
-  modeBtn.onclick = () => { ui.mode = ui.mode === 'aligned' ? 'rolling' : 'aligned'; applyUi(); render(); save(); };
+  modeBtn.onclick = () => { ui.mode = ui.mode === 'aligned' ? 'rolling' : 'aligned'; ui.modeSet = true; applyUi(); render(); save(); };
   colBtn.onclick = () => { ui.collapsed = !ui.collapsed; applyUi(); render(); save(); };
+  deepBox.onchange = () => { ui.deep = deepBox.checked; save(); send({ type: 'deep', from: deepTarget() }); };
   hd.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button') || e.button !== 0) return;
     const sx = e.clientX - ui.x, sy = e.clientY - ui.y;
@@ -85,18 +104,25 @@
   });
   addEventListener('resize', place);
 
+  function renderStatus() {
+    const ok = !!(st && st.ok);
+    stEl.textContent = !st ? 'connecting' : st.mode === 'ws' ? '● live' : st.mode === 'rest' ? '● live (REST)' : 'connecting';
+    stEl.classList.toggle('bad', !ok || !!(st && st.err));
+    const ws = st ? st.ws : 'starting…';
+    slEl.innerHTML = `WS: <span class="${ok ? '' : 'warn'}">${esc(ws)}</span> · history: ${esc(st ? st.hist : 'off')}` +
+      (st && st.err ? ` · <span class="warn">${esc(st.err)}</span>` : '');
+    slEl.title = slEl.textContent;
+  }
+
   function render() {
     if (!cur) return;
-    const ok = status.startsWith('live'); // "live (ws)" / "live (rest poll)", maybe with " · <rest warning>"
-    stEl.textContent = ok ? status.split(' · ')[0] : 'connecting';
-    stEl.title = status;
-    stEl.classList.toggle('bad', !ok || status.includes(' · '));
-    diagEl.textContent = ok && !status.includes(' · ') ? '' : status; // full detail: host tried, last error
+    renderStatus();
     if (ui.collapsed || document.hidden) return;
     const { base, quote } = cur;
-    const html = C.windowRanges(Date.now() + clockOffset, ui.mode).map((w) => {
+    const html = C.windowRanges(Date.now() + clockOffset, ui.mode, chart).map((w) => {
       const o = agg.sum(w.from, w.to);
-      let s = `<div class="w"><div class="wh"><span>${w.label}${w.prev ? ' (open candle)' : ''}${filling(w.from)}</span>
+      const name = `${w.label}${w.aligned ? ' (open candle)' : ''}${w.hl ? ' <span class="tag">· chart</span>' : ''}`;
+      let s = `<div class="w${w.hl ? ' hl' : ''}${w.chart ? ' chart' : ''}"><div class="wh"><span>${name}${coverage(w, false)}</span>
         <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${bar(o)}
         <table><tr><td></td><th class="g">Buy</th><th class="r">Sell</th><th>Δ</th></tr>
         <tr><td>${base}</td><td class="g">${fq.format(o.buyQty)}</td><td class="r">${fq.format(o.sellQty)}</td><td class="${sc(o.deltaQty)}">${fd(fq, o.deltaQty)}</td></tr>
@@ -104,7 +130,7 @@
         <tr><td>trades</td><td class="g">${o.buyCount}</td><td class="r">${o.sellCount}</td><td>${o.buyCount + o.sellCount}</td></tr></table>`;
       if (w.prev) {
         const p = agg.sum(w.prev.from, w.prev.to);
-        s += `<div class="prev"><div class="wh"><span>last closed ${w.label}${filling(w.prev.from)}</span>
+        s += `<div class="prev"><div class="wh"><span>last closed ${w.chart ? w.label.slice(6) : w.label}${coverage(w.prev, true)}</span>
           <span><span class="g">${p.buyPct.toFixed(1)}%</span> / <span class="r">${p.sellPct.toFixed(1)}%</span></span></div>${bar(p)}
           <table><tr><td>${base}</td><td class="g">${fq.format(p.buyQty)}</td><td class="r">${fq.format(p.sellQty)}</td><td class="${sc(p.deltaQty)}">${fd(fq, p.deltaQty)}</td></tr>
           <tr><td>${quote}</td><td class="g">${fv.format(p.buyQuote)}</td><td class="r">${fv.format(p.sellQuote)}</td><td class="${sc(p.deltaQuote)}">${fd(fv, p.deltaQuote)}</td></tr></table></div>`;
@@ -114,45 +140,75 @@
     bd.innerHTML = html;
   }
 
+  // ---------- chart interval (Binance keeps the selected one in localStorage; the toolbar as fallback) ----------
+  function readChart() {
+    try {
+      const v = JSON.parse(localStorage.getItem('chart_spot')).state.interval;
+      if (v != null) return C.parseInterval(v); // "time" (line chart) -> null: no chart row
+    } catch { /* key missing or format changed */ }
+    const btn = document.querySelector('div[id].typography-caption0.text-PrimaryText'); // active toolbar button, id = interval
+    return btn ? C.parseInterval(btn.id) : null;
+  }
+  function checkChart() {
+    const c = readChart();
+    if ((c && c.label) === (chart && chart.label)) return;
+    chart = c;
+    if (ui.deep) send({ type: 'deep', from: deepTarget() });
+    render();
+  }
+  // Deep backfill target, or null when off or already covered.
+  function deepTarget() {
+    if (!ui.deep) return null;
+    const from = C.deepFrom(Date.now() + clockOffset, chart);
+    return from < coverFrom ? from : null;
+  }
+
   // ---------- data via service worker port ----------
+  function send(msg) { if (port) try { port.postMessage(msg); } catch { /* port died; onDisconnect reconnects */ } }
+
   function connect() {
-    retry = null;
-    if (!cur) return;
+    clearTimeout(retry); retry = null;
+    if (!cur || port) return;
     let p;
     try { p = chrome.runtime.connect({ name: 'taker-flow' }); } catch { return shutdown(); } // extension reloaded
     port = p;
     p.onMessage.addListener((m) => {
       if (p !== port) return;
       if (m.type === 'trades') {
+        if (coverFrom === Infinity && m.t.length) coverFrom = (Math.floor(m.t[0][1] / 1000) + 1) * 1000; // first second we saw whole
         for (const t of m.t) agg.add(t[0], t[1], t[2], t[3], t[4], t[5]);
         if (m.E) clockOffset = m.E - Date.now();
-      } else if (m.type === 'coverage') coverFrom = Math.min(coverFrom, m.from);
-      else if (m.type === 'status') status = m.s;
+      } else if (m.type === 'coverage') coverFrom = m.reset ? m.from : Math.min(coverFrom, m.from);
+      else if (m.type === 'status') st = m.s;
     });
     p.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError; // read it: otherwise Chrome logs "Unchecked runtime.lastError"
       if (p !== port) return;
       port = null;
-      status = 'reconnecting';
+      st = { ws: 'reconnecting to extension…', ok: false, err: '', hist: st ? st.hist : 'off' };
       retry = setTimeout(connect, 1000); // service worker was stopped; resume from our last id
     });
-    // Only ask for a gap fill if our history is complete; otherwise a full backfill (deduped).
-    const complete = agg.lastId >= 0 && coverFrom <= Date.now() - 3600000;
-    p.postMessage({ type: 'start', symbol: cur.symbol, knownId: complete ? agg.lastId : null });
+    // Resume after our last id (the feed fills the gap, or reports a hole), or a fresh start.
+    p.postMessage({ type: 'start', symbol: cur.symbol, knownId: agg.lastId >= 0 ? agg.lastId : null, deepFrom: deepTarget() });
+  }
+  function disconnect() {
+    clearTimeout(retry); retry = null;
+    const p = port; port = null;
+    if (p) p.disconnect();
   }
 
   function stop() {
-    clearTimeout(retry);
-    const p = port; port = null;
-    if (p) p.disconnect();
+    disconnect();
     cur = null;
     host.remove();
   }
 
   function start(sym) {
     stop();
-    cur = sym; agg = new C.Aggregator(); coverFrom = Infinity; status = 'connecting'; clockOffset = 0;
+    cur = sym; agg = new C.Aggregator(); coverFrom = Infinity; st = null; clockOffset = 0;
     titleEl.textContent = `${sym.base}/${sym.quote} taker flow`;
     bd.innerHTML = '';
+    chart = readChart();
     document.documentElement.appendChild(host);
     applyUi();
     connect();
@@ -168,9 +224,20 @@
     else if (!sym && cur) stop();
   }
 
-  chrome.storage.local.get(KEY).then((r) => Object.assign(ui, r[KEY])).catch(() => {}).finally(() => {
-    checkUrl();
-    watcher = setInterval(checkUrl, 1000); // SPA navigation: isolated world can't hook the page's history API
+  // bfcache: a cached page must not hold the port (Chrome then kills it with a lastError); resume on restore.
+  addEventListener('pagehide', disconnect);
+  addEventListener('pageshow', (e) => { if (e.persisted && cur) connect(); });
+
+  // Start the feed at once (the WebSocket opens in parallel with this storage read finishing).
+  checkUrl();
+  chrome.storage.local.get(KEY).then((r) => {
+    const saved = r[KEY] || {};
+    Object.assign(ui, saved);
+    if (!saved.modeSet) ui.mode = 'aligned'; // versions <= 1.0.1 always saved 'rolling'
+    if (ui.deep) send({ type: 'deep', from: deepTarget() });
+    applyUi();
+  }).catch(() => {}).finally(() => {
+    watcher = setInterval(() => { checkUrl(); if (cur) checkChart(); }, 1000); // SPA navigation + chart interval changes
     ticker = setInterval(render, 250); // <= 4 recomputes per second
   });
 })();

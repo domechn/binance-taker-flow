@@ -2,7 +2,7 @@
 # Packages the extension into dist/binance-taker-flow-<version>.zip (for the Chrome Web Store or sharing).
 set -euo pipefail
 cd "$(dirname "$0")"
-node --test
+timeout 120 node --test test/*.test.js
 version=$(node -p "require('./manifest.json').version")
 out="dist/binance-taker-flow-$version.zip"
 mkdir -p dist && rm -f "$out"

@@ -1,27 +1,34 @@
-// Network side: aggTrade WebSocket with host rotation, connect timeout and stall watchdog,
-// REST backfill, and a REST polling fallback when no WebSocket host works (e.g. HTTPS-only proxies).
+// Network side: aggTrade WebSocket raced across hosts, stall watchdog, a REST polling fallback when no
+// WebSocket host works (e.g. HTTPS-only proxies), a one-request light backfill and an optional deep backfill.
 // Runs in the MV3 service worker (importScripts) and in node (scripts/live-check.js, tests).
 (function (root) {
   'use strict';
 
-  // [label, url builder]. /stream?streams= is the combined-stream path; some proxies only pass one of them.
+  // [label, url builder], in try order. /stream?streams= is the combined-stream path; some proxies only pass one.
+  // :9443 is last: on some networks its handshake never completes, while :443 and vision open in ~300 ms.
   const WS_HOSTS = [
-    ['9443', (s) => `wss://stream.binance.com:9443/ws/${s}@aggTrade`],
     ['443', (s) => `wss://stream.binance.com:443/ws/${s}@aggTrade`],
     ['vision', (s) => `wss://data-stream.binance.vision/ws/${s}@aggTrade`],
     ['443 combined', (s) => `wss://stream.binance.com:443/stream?streams=${s}@aggTrade`],
     ['vision combined', (s) => `wss://data-stream.binance.vision/stream?streams=${s}@aggTrade`],
+    ['9443', (s) => `wss://stream.binance.com:9443/ws/${s}@aggTrade`],
   ];
+  const LATE_HOST = '9443'; // never moved to the front, even if it was the last one that worked
+  // Host order with the last working host first (unless it is the late fallback).
+  const hostOrder = (prefer) => (prefer === LATE_HOST ? [...WS_HOSTS] : [...WS_HOSTS].sort((a, b) => (b[0] === prefer) - (a[0] === prefer)));
   const REST_HOSTS = ['https://api.binance.com', 'https://data-api.binance.vision'];
   const TIMING = {
-    connectTimeout: 5000, // WS not open by then: next host
+    connectTimeout: 3000, // a WS attempt not open by then has failed
+    stagger: 300, // Happy-Eyeballs: start the next host this long after the previous one...
+    maxParallel: 2, // ...with at most this many attempts in flight
     stallAfter: 60000, // open but silent: send LIST_SUBSCRIPTIONS
     pingTimeout: 15000, // no reply to that: reconnect
-    restAfter: 15000, // WS down this long (or 2 full host rounds): start REST polling
+    restAfter: 4000, // WS not live this long (or 2 failed rounds): start REST polling
     wsRetryWhilePolling: 60000,
     poll: 1000,
     fetchTimeout: 15000,
     watch: 1000,
+    gapSpan: 5 * 60000, // without deep backfill, a gap fill reaches back at most this far
   };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const noop = () => {};
@@ -70,10 +77,10 @@
   }
 
   // Fetch ids [lowId, hi] newest-first by fromId pages, stopping once older than fromMs.
-  // Newest-first means the 1m window is complete after the first round.
-  async function backfillDown({ S, hi, lowId, fromMs, onTrades, onProgress, get, concurrency = 4 }) {
+  // onProgress(oldestMs, lowestId) after each round: everything from lowestId up to hi has been delivered.
+  async function backfillDown({ S, hi, lowId, fromMs, onTrades, onProgress = noop, get, concurrency = 4 }) {
     let oldest = Infinity;
-    while (hi >= lowId) {
+    while (hi >= lowId && !(oldest < fromMs)) {
       const pages = [];
       for (let k = 0; k < concurrency && hi >= lowId; k++) {
         const lo = Math.max(lowId, hi - 999);
@@ -85,34 +92,53 @@
         onTrades(rows.map(toTuple));
         oldest = Math.min(oldest, rows[0].T);
       }
-      if (onProgress) onProgress(oldest);
-      if (oldest < fromMs) break;
+      onProgress(oldest, hi + 1);
     }
+    return { oldest, low: hi + 1 };
   }
 
   // knownId: last aggregate id the consumer already has contiguously (null = fresh start).
-  // Status strings start with "live" when data flows: "live (ws)" or "live (rest poll)".
+  // deepFrom: epoch ms to backfill history to (null = light mode: one REST request, then live only).
+  // onCoverage(fromMs, reset): trades from fromMs on are complete (reset: forget older coverage, there is a hole).
+  // onStatus({ ws, ok, mode, err, hist }): ws/hist are short texts for the user, ok = data is flowing.
   function createFeed({
-    symbol, knownId = null, backfillFrom, onTrades, onCoverage = noop, onStatus = noop,
+    symbol, knownId = null, deepFrom = null, preferHost = null, onTrades, onCoverage = noop, onStatus = noop, onHost = noop,
     WS = root.WebSocket, fetch: fetchFn = defaultFetch, log = (...a) => console.log('[taker-flow]', ...a), timing = TIMING,
   }) {
     if (!/^[a-z0-9]{2,30}$/.test(symbol)) throw new Error('bad symbol ' + symbol);
     const T = { ...TIMING, ...timing };
     const S = symbol.toUpperCase();
     const ctl = new AbortController();
-    // topId: highest id such that everything from the backfill up to it has been delivered.
+    // topId: highest id such that everything from the first fill up to it has been delivered.
     let topId = knownId, chain = Promise.resolve(), closed = false;
-    let sock = null, wsTimer = null, pollTimer = null, hostIdx = 0, attempts = 0, wsDownSince = Date.now();
-    let polling = false, pollGen = 0, pollOk = false, wsDetail = `connecting ws ${WS_HOSTS[0][0]}`, restErr = '', lastStatus = '';
+    let sock = null, wsTimer = null, cancelRound = noop, pollTimer = null, rounds = 0, wsDownSince = Date.now(), lastHost = preferHost;
+    let polling = false, pollGen = 0, pollOk = false, wsDetail = 'connecting', restErr = '', lastStatus = '';
+    // Deep backfill: runs outside the REST queue so it never delays gap fills or polling.
+    // deepLow/deepLowT: lowest id (and its time) delivered contiguously up to the head; resuming starts below knownId.
+    let deepTarget = deepFrom, deepLow = knownId == null ? null : knownId + 1, deepLowT = knownId == null ? Infinity : Date.now();
+    let deepCtl = null, deepErr = '';
 
-    const get = (path) => getJSON(path, ctl.signal, (m) => { if (m !== restErr) log(S, m); restErr = m; emit(); }, fetchFn, T.fetchTimeout)
+    const getWith = (signal) => (path) => getJSON(path, signal, (m) => { if (m !== restErr) log(S, m); restErr = m; emit(); }, fetchFn, T.fetchTimeout)
       .then((r) => { if (restErr) { restErr = ''; emit(); } return r; });
+    const get = getWith(ctl.signal);
 
+    function histText() {
+      if (deepTarget == null) return 'off';
+      if (deepErr) return 'error: ' + deepErr;
+      if (deepLow == null) return 'waiting';
+      if (deepLowT <= deepTarget || deepLow <= 0) return 'done';
+      const top = Date.now();
+      return `loading ${Math.max(0, Math.min(99, Math.floor((100 * (top - deepLowT)) / (top - deepTarget))))}%`;
+    }
     function emit() {
       if (closed) return;
-      let s = sock && sock.live ? 'live (ws)' : polling && pollOk ? 'live (rest poll)' : wsDetail;
-      if (restErr) s += ' · ' + restErr;
-      if (s !== lastStatus) { lastStatus = s; onStatus(s); }
+      const ws = sock && sock.live;
+      const st = {
+        ws: ws ? `live (${sock.label})` : polling && pollOk ? `rest poll · ${wsDetail}` : wsDetail,
+        ok: !!ws || (polling && pollOk), mode: ws ? 'ws' : polling && pollOk ? 'rest' : null, err: restErr, hist: histText(),
+      };
+      const key = JSON.stringify(st);
+      if (key !== lastStatus) { lastStatus = key; onStatus(st); }
     }
 
     // Queued REST work runs one at a time, so topId only moves forward contiguously.
@@ -122,37 +148,64 @@
       return p;
     }
 
-    // Full backfill when we know nothing yet, otherwise only the gap after topId.
     const fill = () => enqueue(async () => {
-      const full = topId == null;
-      const fromMs = backfillFrom(Date.now());
-      const latest = (await get(`/api/v3/aggTrades?symbol=${S}&limit=1`))[0];
-      if (latest) {
-        await backfillDown({ S, hi: latest.a, lowId: full ? 0 : topId + 1, fromMs, onTrades, get, onProgress: full ? onCoverage : null });
-        topId = Math.max(topId == null ? -1 : topId, latest.a); // only after success, so a failed fill is retried
+      if (topId == null) { // first fill: one request for the newest 1000 trades (covers the current minute on most pairs)
+        const rows = await get(`/api/v3/aggTrades?symbol=${S}&limit=1000`);
+        if (!rows.length) return;
+        onTrades(rows.map(toTuple));
+        topId = rows[rows.length - 1].a;
+        deepLow = rows[0].a; deepLowT = rows[0].T;
+        onCoverage(rows[0].T + 1); // +1 ms: an older aggTrade can share rows[0]'s timestamp
+        emit();
+        runDeep();
+        return;
       }
-      if (full) onCoverage(fromMs);
+      // Gap after topId (WS reconnect, worker restart). Bounded: a long sleep leaves a hole, reported as a reset.
+      const latest = (await get(`/api/v3/aggTrades?symbol=${S}&limit=1`))[0];
+      if (!latest || latest.a <= topId) return;
+      const fromMs = Math.min(Date.now() - T.gapSpan, deepTarget == null ? Infinity : deepTarget);
+      const r = await backfillDown({ S, hi: latest.a, lowId: topId + 1, fromMs, onTrades, get });
+      if (r.low > topId + 1) { // gave up before reaching topId
+        log(S, `gap too long, coverage restarts at ${new Date(r.oldest).toISOString()}`);
+        onCoverage(r.oldest + 1, true);
+        abortDeep(); deepLow = r.low; deepLowT = r.oldest; runDeep();
+      }
+      topId = Math.max(topId, latest.a); // only after success, so a failed fill is retried
     });
 
-    function connect() {
-      if (closed) return;
-      const [label, url] = WS_HOSTS[hostIdx];
-      log(S, `ws ${label} connecting ${url(symbol)}`);
-      const s = new WS(url(symbol));
-      const me = { ws: s, label, live: false, synced: false, top: -1, lastMsg: 0, pingAt: 0, fail };
-      sock = me;
-      me.timeout = setTimeout(() => fail('timeout'), T.connectTimeout);
+    function abortDeep() { if (deepCtl) deepCtl.abort(); deepCtl = null; }
+    async function runDeep() {
+      if (closed || deepCtl || deepTarget == null || deepLow == null || deepLowT <= deepTarget || deepLow <= 0) return emit();
+      const dc = deepCtl = new AbortController();
+      deepErr = '';
+      log(S, `deep backfill to ${new Date(deepTarget).toISOString()}`);
+      emit();
+      try {
+        await backfillDown({
+          S, hi: deepLow - 1, lowId: 0, fromMs: deepTarget, concurrency: 2, get: getWith(AbortSignal.any([ctl.signal, dc.signal])),
+          onTrades: (t) => { if (!dc.signal.aborted) onTrades(t); },
+          onProgress: (oldest, low) => {
+            if (dc.signal.aborted) return;
+            deepLow = low; deepLowT = Math.min(deepLowT, oldest);
+            onCoverage(deepLowT + 1);
+            emit();
+          },
+        });
+      } catch (e) {
+        if (!dc.signal.aborted && !closed) { deepErr = e.message; log(S, 'deep backfill failed', e.message); }
+      }
+      if (deepCtl !== dc) return; // aborted and possibly restarted
+      deepCtl = null;
+      if (!deepErr) runDeep(); // the target may have moved back meanwhile
+      else emit();
+    }
 
-      s.onopen = () => {
-        if (sock !== me) return;
-        clearTimeout(me.timeout);
-        me.live = true; me.lastMsg = Date.now(); attempts = 0;
-        if (polling) { polling = false; clearTimeout(pollTimer); log(S, 'ws back, stopping REST poll'); }
-        log(S, `ws ${label} open`);
-        emit();
-        // The gap fill fetches "latest" after open, so it reaches the first streamed id.
-        fill().then(() => { if (sock === me) { me.synced = true; if (me.top > topId) topId = me.top; } }, noop);
-      };
+    function adopt(me) {
+      sock = me; me.live = true; me.lastMsg = Date.now(); rounds = 0; lastHost = me.label;
+      if (polling) { polling = false; clearTimeout(pollTimer); log(S, 'ws back, stopping REST poll'); }
+      log(S, `ws ${me.label} open`);
+      onHost(me.label);
+      const s = me.ws;
       s.onmessage = (ev) => {
         if (sock !== me) return;
         me.lastMsg = Date.now(); me.pingAt = 0;
@@ -162,30 +215,74 @@
         if (me.synced && t.a > topId) topId = t.a;
         onTrades([toTuple(t)], t.E);
       };
-      s.onerror = noop; // onclose follows
-      s.onclose = (ev) => fail(`closed (code ${ev.code})`);
-
-      function fail(why) {
+      s.onclose = (ev) => me.fail(`closed (code ${ev.code})`);
+      me.fail = (why) => {
         if (sock !== me || closed) return;
-        sock = null;
-        clearTimeout(me.timeout);
-        s.onopen = s.onmessage = s.onclose = null;
-        try { s.close(); } catch { /* still CONNECTING in some engines */ }
-        let delay;
-        if (me.live) { wsDownSince = Date.now(); delay = 1000; } // was working: same host again soon
-        else {
-          attempts++;
-          hostIdx = (hostIdx + 1) % WS_HOSTS.length;
-          if (attempts >= 2 * WS_HOSTS.length) startPoll();
-          // Next host right away inside a round; back off (or wait long while REST polling works) after a full round.
-          delay = attempts % WS_HOSTS.length ? 0 : polling ? T.wsRetryWhilePolling : Math.min(1000 * 2 ** (attempts / WS_HOSTS.length - 1), 30000);
-        }
-        const next = WS_HOSTS[hostIdx][0];
-        wsDetail = `ws ${label} ${why} → ${delay ? `retry ${next} in ${Math.round(delay / 1000)}s` : 'trying ' + next}`;
+        sock = null; wsDownSince = Date.now();
+        s.onmessage = s.onclose = null;
+        try { s.close(); } catch { /* ignore */ }
+        wsDetail = `${me.label} ${why} → reconnecting`;
+        log(S, wsDetail);
+        emit();
+        wsTimer = setTimeout(connect, 1000); // was working: race again soon, that host first
+      };
+      emit();
+      // The gap fill fetches "latest" after open, so it reaches the first streamed id.
+      fill().then(() => { if (sock === me) { me.synced = true; if (me.top > topId) topId = me.top; } }, noop);
+    }
+
+    // One round: start hosts staggered (last working host first), keep the first that opens, close the rest.
+    function connect() {
+      if (closed) return;
+      const order = hostOrder(lastHost);
+      const tries = new Set();
+      let next = 0, failed = 0, won = false, lastErr = '';
+      const detail = () => {
+        wsDetail = `connecting ${[...tries].map((t) => t.label).join(', ')}…${lastErr ? ` (${lastErr})` : ''}`;
+        emit();
+      };
+      const stagger = setInterval(() => { if (tries.size < T.maxParallel) launch(); }, T.stagger);
+      const drop = (me) => {
+        tries.delete(me); clearTimeout(me.timeout);
+        const s = me.ws; s.onopen = s.onclose = null;
+      };
+      const dropAll = () => { for (const t of [...tries]) { drop(t); try { t.ws.close(); } catch { /* still CONNECTING in some engines */ } } };
+      const end = () => { clearInterval(stagger); cancelRound = noop; };
+      cancelRound = () => { end(); dropAll(); };
+      function lose(me, why) {
+        if (won || closed || !tries.has(me)) return;
+        drop(me);
+        try { me.ws.close(); } catch { /* ignore */ }
+        failed++; lastErr = `${me.label} ${why}`;
+        log(S, `ws ${lastErr}`);
+        if (failed < order.length) { launch(); return detail(); }
+        end();
+        rounds++;
+        if (rounds >= 2) startPoll();
+        const delay = polling ? T.wsRetryWhilePolling : Math.min(1000 * 2 ** (rounds - 1), 30000);
+        wsDetail = `all ws hosts failed (last: ${lastErr}) → retry in ${Math.round(delay / 1000)}s`;
         log(S, wsDetail);
         emit();
         wsTimer = setTimeout(connect, delay);
       }
+      function launch() {
+        if (won || closed || next >= order.length) { if (next >= order.length) clearInterval(stagger); return; }
+        const [label, url] = order[next++];
+        log(S, `ws ${label} connecting ${url(symbol)}`);
+        const s = new WS(url(symbol));
+        const me = { ws: s, label, live: false, synced: false, top: -1, lastMsg: 0, pingAt: 0, fail: noop };
+        tries.add(me);
+        me.timeout = setTimeout(() => lose(me, 'timeout'), T.connectTimeout);
+        s.onerror = noop; // onclose follows
+        s.onclose = (ev) => lose(me, `closed (code ${ev.code})`);
+        s.onopen = () => {
+          if (won || closed || !tries.has(me)) return;
+          won = true; end(); drop(me); dropAll();
+          adopt(me);
+        };
+        detail();
+      }
+      launch();
     }
 
     function startPoll() {
@@ -197,7 +294,7 @@
       const step = () => {
         if (!polling || closed || gen !== pollGen) return;
         enqueue(async () => {
-          if (!polling || topId == null) return false; // WS came back, or backfill has not found the head yet
+          if (!polling || topId == null) return false; // WS came back, or the first fill has not found the head yet
           const rows = await get(`/api/v3/aggTrades?symbol=${S}&fromId=${topId + 1}&limit=1000`);
           if (rows.length) { onTrades(rows.map(toTuple)); topId = Math.max(topId, rows[rows.length - 1].a); }
           if (!pollOk) { pollOk = true; log(S, 'REST poll live'); }
@@ -221,20 +318,29 @@
       }
     }
 
-    emit();
-    fill(); // backfill does not wait for the WebSocket
-    connect();
+    connect(); // WebSocket first: nothing waits for REST
+    fill();
+    runDeep(); // only when resuming with knownId; a fresh start anchors after the first fill
+
     const watchTimer = setInterval(watch, T.watch);
     return {
+      // Change the deep backfill target (null = stop). Already fetched history stays.
+      deepen(fromMs) {
+        if (closed) return;
+        if (fromMs == null || (deepTarget != null && fromMs > deepTarget)) abortDeep(); // less needed: restart with the new target
+        deepTarget = fromMs;
+        deepErr = '';
+        runDeep();
+      },
       close() {
-        closed = true; polling = false; ctl.abort();
-        clearTimeout(wsTimer); clearTimeout(pollTimer); clearInterval(watchTimer);
-        if (sock) { const s = sock.ws; clearTimeout(sock.timeout); sock = null; s.onopen = s.onmessage = s.onclose = null; try { s.close(); } catch { /* ignore */ } }
+        closed = true; polling = false; ctl.abort(); abortDeep();
+        cancelRound(); clearTimeout(wsTimer); clearTimeout(pollTimer); clearInterval(watchTimer);
+        if (sock) { const s = sock.ws; sock = null; s.onmessage = s.onclose = null; try { s.close(); } catch { /* ignore */ } }
       },
     };
   }
 
-  const api = { createFeed, getJSON, toTuple, WS_HOSTS, REST_HOSTS, TIMING };
+  const api = { createFeed, getJSON, toTuple, WS_HOSTS, hostOrder, REST_HOSTS, TIMING };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TakerFlowFeed = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

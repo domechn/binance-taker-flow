@@ -22,7 +22,7 @@ class BlackHoleWS { constructor(url) { console.log('ws connect (black hole)', ur
 
 const feed = F.createFeed({
   symbol,
-  backfillFrom: C.backfillStart,
+  deepFrom: C.backfillStart(Date.now()), // the optional deep backfill, so the closed 1m/1h candles can be cross-checked
   WS: blockWs ? BlackHoleWS : LoggingWS,
   onTrades: (ts, E) => {
     for (const t of ts) {
@@ -31,7 +31,7 @@ const feed = F.createFeed({
     }
   },
   onCoverage: (from) => { coverFrom = Math.min(coverFrom, from); },
-  onStatus: (s) => { statuses.add(s); console.log('status:', s); },
+  onStatus: (s) => { statuses.add(s); console.log('status:', JSON.stringify(s)); },
 });
 
 const fmt = (o) => `buy ${o.buyQty.toFixed(5)} / sell ${o.sellQty.toFixed(5)} ${S}  quote buy ${o.buyQuote.toFixed(2)} / sell ${o.sellQuote.toFixed(2)}  ` +
@@ -93,8 +93,8 @@ setTimeout(async () => {
   feed.close();
   console.log(`\nws url used: ${wsUrl}; live trades ${live}, backfilled trades ${backfilled}, id ranges ${JSON.stringify(agg.ids.r)}`);
   if (!live) { console.log('FAIL no live trades received'); failed++; }
-  const want = blockWs ? 'live (rest poll)' : 'live (ws)';
-  check(`status reached "${want}"`, [...statuses].some((s) => s.startsWith(want)), [...statuses].join(' | '));
+  const want = blockWs ? 'rest' : 'ws';
+  check(`status reached mode "${want}"`, [...statuses].some((s) => s.mode === want), [...statuses].map((s) => s.ws).join(' | '));
   if (coverFrom > C.backfillStart(Date.now())) { console.log('FAIL backfill did not complete (covered from ' + coverFrom + ')'); failed++; }
   try { await crossCheck(); } catch (e) { console.log('FAIL cross-check error', e.message); failed++; }
   console.log(failed ? `\n${failed} check(s) FAILED` : '\nALL CHECKS PASSED');

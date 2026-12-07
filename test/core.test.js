@@ -63,17 +63,63 @@ test('Aggregator buckets per second, classifies, dedupes', () => {
   assert.equal(empty.buyPct, 50);
 });
 
-test('Aggregator ring: constant memory, stale slots ignored, too-old trades rejected', () => {
-  const a = new C.Aggregator(10);
+test('Aggregator rings: constant memory, stale slots ignored, too-old trades rejected', () => {
+  const a = new C.Aggregator(10, 5); // 10 s, 5 min
   a.add(1, 0, 1, 1, false); // sec 0
-  a.add(2, 10_000, 1, 5, false); // sec 10 reuses slot 0
-  assert.equal(a.sum(0, 0).buyQty, 0);
-  assert.equal(a.sum(10, 10).buyQty, 5);
-  assert.equal(a.add(3, 0, 1, 1, false), false); // older than the slot's data
-  assert.equal(a.sum(0, 10).buyQty, 5); // window clamped to ring size
-  for (let i = 0; i < 100000; i++) a.add(10 + i, 20_000 + i * 37, 1, 1, i % 2 === 0);
-  assert.equal(a.stamp.length, 10);
-  assert.ok(a.ids.r.length <= 2);
+  a.add(2, 10_000, 1, 5, false); // sec 10 reuses second slot 0
+  assert.equal(a.sec.stamp[0], 10);
+  assert.equal(a.min.v[0][0], 6); // minute 0 holds both
+  a.add(3, 300_000, 1, 2, false); // minute 5 reuses minute slot 0
+  assert.equal(a.add(4, 1_000, 1, 1, false), false); // older than the minute ring holds
+  assert.equal(a.ids.has(4), false);
+  for (let i = 0; i < 100000; i++) a.add(10 + i, 400_000 + i * 37, 1, 1, i % 2 === 0);
+  assert.equal(a.sec.stamp.length, 10);
+  assert.equal(a.min.stamp.length, 5);
+  assert.ok(a.ids.r.length <= 3);
+});
+
+test('Aggregator: spans longer than the second ring use minute buckets, exact on minute-aligned windows', () => {
+  const a = new C.Aggregator();
+  const t0 = Date.UTC(2026, 11, 7, 8); // 08:00, a 4h candle open
+  const want = { buyQty: 0, sellQty: 0, buyCount: 0, sellCount: 0 };
+  let id = 0;
+  for (let t = t0; t < t0 + 3.5 * 3600000; t += 7919) { // ~1600 trades over 3.5 h
+    const sell = id % 3 === 0, q = (id % 5) + 1;
+    a.add(++id, t, 100, q, sell);
+    want[sell ? 'sellQty' : 'buyQty'] += q; want[sell ? 'sellCount' : 'buyCount']++;
+  }
+  const now = t0 + 3.5 * 3600000, o = a.sum(t0 / 1000, Math.floor(now / 1000));
+  for (const k of Object.keys(want)) assert.equal(o[k], want[k], k);
+  assert.equal(o.buyQuote, want.buyQty * 100);
+  // the short path still sees only the second ring
+  assert.equal(a.sum(Math.floor(now / 1000) - 59, Math.floor(now / 1000)).buyCount + a.sum(Math.floor(now / 1000) - 59, Math.floor(now / 1000)).sellCount, 8);
+});
+
+test('parseInterval', () => {
+  assert.deepEqual(C.parseInterval('4h'), { label: '4h', n: 4, unit: 'h' });
+  assert.equal(C.parseInterval('1M').unit, 'M'); // month, not minute
+  assert.equal(C.parseInterval('1m').unit, 'm');
+  for (const v of ['1s', '3m', '5m', '30m', '2h', '12h', '1d', '3d', '1w']) assert.equal(C.parseInterval(v).label, v);
+  for (const v of ['time', '', null, undefined, '0m', '1y', '4H', 'abc', '100m']) assert.equal(C.parseInterval(v), null, String(v));
+});
+
+test('candleOpen follows Binance kline rules (UTC; 3d, Monday weeks, months)', () => {
+  const t = Date.UTC(2026, 11, 9, 14, 37, 42); // Wed 2026-12-09
+  const o = (v, at = t) => new Date(C.candleOpen(at, C.parseInterval(v))).toISOString();
+  assert.equal(o('1s'), '2026-12-09T14:37:42.000Z');
+  assert.equal(o('5m'), '2026-12-09T14:35:00.000Z');
+  assert.equal(o('30m'), '2026-12-09T14:30:00.000Z');
+  assert.equal(o('4h'), '2026-12-09T12:00:00.000Z');
+  assert.equal(o('12h'), '2026-12-09T12:00:00.000Z');
+  assert.equal(o('1d'), '2026-12-09T00:00:00.000Z');
+  assert.equal(o('3d'), '2026-12-07T00:00:00.000Z'); // REST klines: 3d opens 2026-12-04, 2026-12-07
+  assert.equal(o('3d', Date.UTC(2026, 11, 6, 23)), '2026-12-04T00:00:00.000Z');
+  assert.equal(o('1w'), '2026-12-07T00:00:00.000Z'); // Monday
+  assert.equal(o('1w', Date.UTC(2026, 11, 6, 23, 59)), '2026-11-30T00:00:00.000Z'); // Sunday belongs to the previous week
+  assert.equal(o('1w', Date.UTC(2026, 11, 7)), '2026-12-07T00:00:00.000Z');
+  assert.equal(o('1M'), '2026-12-01T00:00:00.000Z');
+  assert.equal(o('1M', Date.UTC(2027, 0, 1) - 1), '2026-12-01T00:00:00.000Z');
+  assert.equal(o('1M', Date.UTC(2027, 0, 5)), '2027-01-01T00:00:00.000Z');
 });
 
 test('windowRanges rolling vs aligned', () => {
@@ -89,9 +135,38 @@ test('windowRanges rolling vs aligned', () => {
   assert.deepEqual(al[0].prev, { from: Date.UTC(2026, 11, 7, 14, 36) / 1000, to: Date.UTC(2026, 11, 7, 14, 37) / 1000 - 1 });
 });
 
+test('windowRanges with the chart interval: extra aligned row, or highlight on a fixed row', () => {
+  const now = Date.UTC(2026, 11, 7, 14, 37, 42, 500), s = Math.floor(now / 1000);
+  assert.equal(C.windowRanges(now, 'aligned', null).length, 3);
+  const dup = C.windowRanges(now, 'aligned', C.parseInterval('15m'));
+  assert.deepEqual(dup.map((w) => [w.label, w.hl]), [['1m', false], ['15m', true], ['1h', false]]);
+  const four = C.windowRanges(now, 'aligned', C.parseInterval('4h'));
+  assert.equal(four.length, 4);
+  assert.deepEqual(four[3], { label: 'Chart 4h', from: Date.UTC(2026, 11, 7, 12) / 1000, to: s, aligned: true, chart: true,
+    prev: { from: Date.UTC(2026, 11, 7, 8) / 1000, to: Date.UTC(2026, 11, 7, 12) / 1000 - 1 } });
+  const month = C.windowRanges(now, 'aligned', C.parseInterval('1M'))[3];
+  assert.deepEqual(month.prev, { from: Date.UTC(2026, 10, 1) / 1000, to: Date.UTC(2026, 11, 1) / 1000 - 1 });
+  const roll = C.windowRanges(now, 'rolling', C.parseInterval('1d'));
+  assert.equal(roll[3].from, Date.UTC(2026, 11, 7) / 1000); // chart row stays kline-aligned in rolling mode
+  assert.equal(roll[3].prev, undefined);
+  assert.equal(C.windowRanges(now, 'rolling', C.parseInterval('1h'))[2].hl, true);
+});
+
+test('deepFrom: previous 1h candle, extended to the chart candle up to 1 day, never further', () => {
+  const now = Date.UTC(2026, 11, 7, 14, 37, 42);
+  assert.equal(C.deepFrom(now), Date.UTC(2026, 11, 7, 13));
+  assert.equal(C.deepFrom(now, C.parseInterval('5m')), Date.UTC(2026, 11, 7, 13));
+  assert.equal(C.deepFrom(now, C.parseInterval('4h')), Date.UTC(2026, 11, 7, 12));
+  assert.equal(C.deepFrom(now, C.parseInterval('1d')), Date.UTC(2026, 11, 7));
+  assert.equal(C.deepFrom(now, C.parseInterval('3d')), Date.UTC(2026, 11, 7, 13)); // too long: "since" label instead
+  assert.equal(C.deepFrom(now, C.parseInterval('1w')), Date.UTC(2026, 11, 7, 13));
+  assert.equal(C.deepFrom(now, C.parseInterval('1M')), Date.UTC(2026, 11, 7, 13));
+});
+
 test('backfillStart covers rolling 1h and the previous 1h candle', () => {
   const now = Date.UTC(2026, 11, 7, 14, 37, 42);
   assert.equal(C.backfillStart(now), Date.UTC(2026, 11, 7, 13));
   assert.ok(C.backfillStart(now) <= now - 3600000);
-  assert.ok(new C.Aggregator().n * 1000 >= now - C.backfillStart(now)); // ring holds the whole backfill
+  assert.ok(new C.Aggregator().sec.n * 1000 >= now - C.backfillStart(now)); // second ring holds the whole 1h backfill
+  assert.ok(new C.Aggregator().min.n * 60000 >= 31 * 86400000); // minute ring holds a whole 1M candle
 });

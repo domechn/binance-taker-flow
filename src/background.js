@@ -3,25 +3,40 @@
 // (Chrome 116+); if the worker is still killed, the content script reconnects with its last id.
 importScripts('core.js', 'feed.js');
 
+const HOST_KEY = 'takerFlowWsHost';
+let preferHost = null; // last WebSocket host that opened, tried first next time
+const hostLoaded = chrome.storage.local.get(HOST_KEY).then((r) => { preferHost = r[HOST_KEY] || null; }, () => {});
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'taker-flow') return;
-  let feed = null;
+  let feed = null, gone = false;
   const post = (msg) => { try { port.postMessage(msg); } catch { if (feed) feed.close(); } };
-  port.onMessage.addListener((msg) => {
-    if (!msg || msg.type !== 'start') return;
+  const start = (msg) => {
     if (feed) feed.close();
     try {
       feed = TakerFlowFeed.createFeed({
         symbol: String(msg.symbol),
         knownId: Number.isSafeInteger(msg.knownId) ? msg.knownId : null,
-        backfillFrom: TakerFlowCore.backfillStart,
+        deepFrom: Number.isFinite(msg.deepFrom) ? msg.deepFrom : null,
+        preferHost,
+        onHost: (h) => { if (h !== preferHost) { preferHost = h; chrome.storage.local.set({ [HOST_KEY]: h }).catch(() => {}); } },
         onTrades: (t, E) => post({ type: 'trades', t, E }),
-        onCoverage: (from) => post({ type: 'coverage', from }),
+        onCoverage: (from, reset) => post({ type: 'coverage', from, reset: !!reset }),
         onStatus: (s) => post({ type: 'status', s }),
       });
     } catch (e) {
-      post({ type: 'status', s: 'error: ' + e.message });
+      post({ type: 'status', s: { ws: 'error: ' + e.message, ok: false, err: '', hist: 'off' } });
     }
+  };
+  port.onMessage.addListener((msg) => {
+    if (!msg) return;
+    // Storage is read once per worker start (a few ms); the WebSocket opens right after.
+    if (msg.type === 'start') hostLoaded.then(() => { if (!gone) start(msg); });
+    else if (msg.type === 'deep') hostLoaded.then(() => { if (feed) feed.deepen(Number.isFinite(msg.from) ? msg.from : null); });
   });
-  port.onDisconnect.addListener(() => { if (feed) feed.close(); });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError; // e.g. tab moved into bfcache: expected, not an error
+    gone = true;
+    if (feed) feed.close();
+  });
 });

@@ -1,4 +1,4 @@
-// Pure logic: classification, per-second buckets, windows, aligned boundaries, dedupe.
+// Pure logic: classification, second/minute buckets, windows, kline boundaries, chart intervals, dedupe.
 // UMD-ish: a classic content script (globalThis.TakerFlowCore) and a CommonJS module for node:test.
 (function (root) {
   'use strict';
@@ -48,40 +48,59 @@
     has(id) { return this.r.some(([lo, hi]) => id >= lo && id <= hi); }
   }
 
-  // Fixed ring of per-second buckets; memory is constant no matter how long it runs.
+  const FIELDS = ['buyQty', 'sellQty', 'buyQuote', 'sellQuote', 'buyCount', 'sellCount'];
+
+  // Fixed ring of n buckets (bucket = epoch second or minute); memory is constant however long it runs.
+  class Ring {
+    constructor(n) { this.n = n; this.stamp = new Float64Array(n).fill(-1); this.v = FIELDS.map(() => new Float64Array(n)); }
+    // Slot for bucket b (a stale slot is reset), or -1 if the slot already holds newer data.
+    slot(b) {
+      const i = b % this.n;
+      if (this.stamp[i] !== b) {
+        if (this.stamp[i] > b) return -1;
+        this.stamp[i] = b;
+        for (const a of this.v) a[i] = 0;
+      }
+      return i;
+    }
+    addTo(o, fromB, toB) {
+      for (let b = Math.max(fromB, toB - this.n + 1); b <= toB; b++) {
+        const i = b % this.n;
+        if (this.stamp[i] === b) for (let k = 0; k < FIELDS.length; k++) o[FIELDS[k]] += this.v[k][i];
+      }
+    }
+  }
+
+  // Per-second buckets for the last ~2 h plus per-minute buckets for ~31 days (long chart candles).
   class Aggregator {
-    constructor(seconds = 7260) {
-      this.n = seconds;
-      this.stamp = new Float64Array(seconds).fill(-1);
-      this.buyQty = new Float64Array(seconds); this.sellQty = new Float64Array(seconds);
-      this.buyQuote = new Float64Array(seconds); this.sellQuote = new Float64Array(seconds);
-      this.buyCount = new Float64Array(seconds); this.sellCount = new Float64Array(seconds);
+    constructor(seconds = 7260, minutes = 44700) {
+      this.sec = new Ring(seconds); this.min = new Ring(minutes);
       this.ids = new IdRanges();
       this.lastId = -1;
     }
-    // Returns false if duplicate or older than the ring can hold.
+    // Returns false if duplicate or older than the rings can hold.
     add(id, timeMs, price, qty, buyerIsMaker, trades = 1) {
-      const sec = Math.floor(timeMs / 1000), i = sec % this.n;
-      if (this.stamp[i] !== sec) {
-        if (this.stamp[i] > sec) return false; // slot already holds newer data
-        this.stamp[i] = sec;
-        this.buyQty[i] = this.sellQty[i] = this.buyQuote[i] = this.sellQuote[i] = this.buyCount[i] = this.sellCount[i] = 0;
-      }
+      const s = Math.floor(timeMs / 1000), mi = this.min.slot(Math.floor(s / 60));
+      if (mi < 0) return false;
       if (!this.ids.add(id)) return false;
       if (id > this.lastId) this.lastId = id;
-      if (buyerIsMaker) { this.sellQty[i] += qty; this.sellQuote[i] += price * qty; this.sellCount[i] += trades; }
-      else { this.buyQty[i] += qty; this.buyQuote[i] += price * qty; this.buyCount[i] += trades; }
+      const si = this.sec.slot(s), side = buyerIsMaker ? 1 : 0; // FIELDS: buy at even index, sell at odd
+      for (const [r, i] of [[this.sec, si], [this.min, mi]]) {
+        if (i < 0) continue; // older than the 2 h second ring: minute ring only
+        r.v[side][i] += qty; r.v[2 + side][i] += price * qty; r.v[4 + side][i] += trades;
+      }
       return true;
     }
-    // Inclusive range of epoch seconds.
+    // Inclusive range of epoch seconds. Spans longer than the second ring use minute buckets for the old part
+    // (fromSec is then rounded down to its minute; long windows are kline-aligned, so that is exact).
     sum(fromSec, toSec) {
       const o = { buyQty: 0, sellQty: 0, buyQuote: 0, sellQuote: 0, buyCount: 0, sellCount: 0 };
-      for (let s = Math.max(fromSec, toSec - this.n + 1); s <= toSec; s++) {
-        const i = s % this.n;
-        if (this.stamp[i] !== s) continue;
-        o.buyQty += this.buyQty[i]; o.sellQty += this.sellQty[i];
-        o.buyQuote += this.buyQuote[i]; o.sellQuote += this.sellQuote[i];
-        o.buyCount += this.buyCount[i]; o.sellCount += this.sellCount[i];
+      const secFrom = toSec - this.sec.n + 61;
+      if (fromSec >= secFrom) this.sec.addTo(o, fromSec, toSec);
+      else {
+        const split = Math.ceil(secFrom / 60) * 60;
+        this.min.addTo(o, Math.floor(fromSec / 60), split / 60 - 1);
+        this.sec.addTo(o, split, toSec);
       }
       o.deltaQty = o.buyQty - o.sellQty;
       o.deltaQuote = o.buyQuote - o.sellQuote;
@@ -92,24 +111,56 @@
     }
   }
 
+  // Binance chart interval ("5m", "4h", "1d", "1w", "1M" = month). null for "time" (line chart) or junk.
+  function parseInterval(v) {
+    const r = /^(\d{1,2})([smhdwM])$/.exec(String(v == null ? '' : v).trim());
+    return r && +r[1] > 0 ? { label: r[1] + r[2], n: +r[1], unit: r[2] } : null;
+  }
+  const UNIT_MS = { s: 1000, m: MINUTE, h: 60 * MINUTE, d: 1440 * MINUTE, w: 7 * 1440 * MINUTE };
+  // Kline open time containing t, using Binance's UTC rules: epoch-aligned up to 1d, 3d candles open on
+  // days where dayNumber % 3 == 1 (checked against REST klines), weeks on Monday, months on the 1st.
+  function candleOpen(t, iv) {
+    if (iv.unit === 'M') {
+      const d = new Date(t), m = d.getUTCFullYear() * 12 + d.getUTCMonth(), o = m - (m % iv.n);
+      return Date.UTC(Math.floor(o / 12), o % 12);
+    }
+    const len = iv.n * UNIT_MS[iv.unit];
+    const off = iv.unit === 'w' ? 4 * UNIT_MS.d : iv.unit === 'd' && iv.n === 3 ? UNIT_MS.d : 0; // 1970-01-05 was a Monday
+    return Math.floor((t - off) / len) * len + off;
+  }
+  // Nominal candle length (months as 31 d); only used to decide how much history is worth fetching.
+  const intervalMs = (iv) => iv.n * (iv.unit === 'M' ? 31 * UNIT_MS.d : UNIT_MS[iv.unit]);
+
   const WINDOWS = [{ label: '1m', ms: MINUTE }, { label: '15m', ms: 15 * MINUTE }, { label: '1h', ms: 60 * MINUTE }];
 
   // Second ranges for each window. rolling: last N*60 s incl. the current second.
   // aligned: current open candle [open, now] plus the last completed candle.
-  function windowRanges(nowMs, mode) {
-    const nowSec = Math.floor(nowMs / 1000);
-    return WINDOWS.map(({ label, ms }) => {
-      if (mode !== 'aligned') return { label, from: nowSec - ms / 1000 + 1, to: nowSec };
+  // chart (parsed interval of the Binance chart): an extra kline-aligned row, or a highlight on the
+  // fixed row with the same interval.
+  function windowRanges(nowMs, mode, chart = null) {
+    const nowSec = Math.floor(nowMs / 1000), aligned = mode === 'aligned';
+    const rows = WINDOWS.map(({ label, ms }) => {
+      const hl = !!chart && chart.label === label;
+      if (!aligned) return { label, from: nowSec - ms / 1000 + 1, to: nowSec, hl };
       const open = alignedStart(nowMs, ms) / 1000;
-      return { label, from: open, to: nowSec, prev: { from: open - ms / 1000, to: open - 1 } };
+      return { label, from: open, to: nowSec, prev: { from: open - ms / 1000, to: open - 1 }, aligned, hl };
     });
+    if (chart && !rows.some((w) => w.hl)) {
+      const open = candleOpen(nowMs, chart), prevOpen = candleOpen(open - 1, chart);
+      // Always candle-aligned: it mirrors the chart's current kline.
+      rows.push({ label: 'Chart ' + chart.label, from: open / 1000, to: nowSec, aligned: true, chart: true,
+        prev: aligned ? { from: prevOpen / 1000, to: open / 1000 - 1 } : undefined });
+    }
+    return rows;
   }
 
-  // Backfill reaches the open of the previous 1h candle (60-120 min back): covers the rolling
-  // 1h window and makes "last completed 1h" exact.
+  // Deep backfill target: the previous 1h candle open (rolling 1h + "last closed 1h"), extended to the chart's
+  // current candle when that is at most 1 day long. Longer candles only accumulate while the page is open.
   const backfillStart = (nowMs) => alignedStart(nowMs, 60 * MINUTE) - 60 * MINUTE;
+  const deepFrom = (nowMs, chart = null) =>
+    Math.min(backfillStart(nowMs), chart && intervalMs(chart) <= UNIT_MS.d ? candleOpen(nowMs, chart) : Infinity);
 
-  const api = { classify, parseSymbol, alignedStart, IdRanges, Aggregator, WINDOWS, windowRanges, backfillStart, MINUTE };
+  const api = { classify, parseSymbol, alignedStart, IdRanges, Aggregator, WINDOWS, windowRanges, backfillStart, deepFrom, parseInterval, candleOpen, intervalMs, MINUTE };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TakerFlowCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
