@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Binance Taker Flow",
+  "version": "1.0.0",
+  "description": "Taker buy vs taker sell volume (1m / 15m / 1h) overlay for Binance spot trade pages.",
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://api.binance.com/*",
+    "https://data-api.binance.vision/*",
+    "wss://stream.binance.com/*",
+    "wss://data-stream.binance.vision/*"
+  ],
+  "background": { "service_worker": "src/background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.binance.com/*"],
+      "js": ["src/core.js", "src/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "minimum_chrome_version": "116"
+}
