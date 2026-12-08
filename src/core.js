@@ -155,8 +155,26 @@
     const off = iv.unit === 'w' ? 4 * UNIT_MS.d : iv.unit === 'd' && iv.n === 3 ? UNIT_MS.d : 0; // 1970-01-05 was a Monday
     return Math.floor((t - off) / len) * len + off;
   }
+  // Close time (exclusive) = next candle's open: true month boundary for 1M (28-31 days).
+  function candleClose(t, iv) {
+    const o = candleOpen(t, iv);
+    if (iv.unit !== 'M') return o + iv.n * UNIT_MS[iv.unit];
+    const d = new Date(o);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + iv.n);
+  }
   // Nominal candle length (months as 31 d); only used to decide how much history is worth fetching.
   const intervalMs = (iv) => iv.n * (iv.unit === 'M' ? 31 * UNIT_MS.d : UNIT_MS[iv.unit]);
+
+  // Time left in the open candle: text "0:23" / "12:34" (candles up to 1h), "3h 12m" / "2d 4h" / "45m" for longer
+  // candles (seconds only in the last minute); pct: elapsed share rounded to 0.5%; warn: final 5 s (>= 4h: 60 s).
+  function candleTimer(nowMs, iv) {
+    const open = candleOpen(nowMs, iv), close = candleClose(nowMs, iv), len = close - open;
+    const s = Math.ceil((close - nowMs) / 1000), long = len > UNIT_MS.h;
+    const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
+    const text = !long || s <= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+      : d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+    return { text, pct: Math.round(((nowMs - open) / len) * 200) / 2, warn: s <= (len >= 4 * UNIT_MS.h ? 60 : 5), close };
+  }
 
   const WINDOWS = [{ label: '1m', ms: MINUTE }, { label: '15m', ms: 15 * MINUTE }, { label: '1h', ms: 60 * MINUTE }];
 
@@ -170,12 +188,12 @@
       const hl = !!chart && chart.label === label;
       if (!aligned) return { label, from: nowSec - ms / 1000 + 1, to: nowSec, hl };
       const open = alignedStart(nowMs, ms) / 1000;
-      return { label, from: open, to: nowSec, prev: { from: open - ms / 1000, to: open - 1 }, aligned, hl };
+      return { label, from: open, to: nowSec, prev: { from: open - ms / 1000, to: open - 1 }, aligned, hl, iv: parseInterval(label) };
     });
     if (chart && !rows.some((w) => w.hl)) {
       const open = candleOpen(nowMs, chart), prevOpen = candleOpen(open - 1, chart);
       // Always candle-aligned: it mirrors the chart's current kline.
-      rows.push({ label: 'Chart ' + chart.label, from: open / 1000, to: nowSec, aligned: true, chart: true,
+      rows.push({ label: 'Chart ' + chart.label, from: open / 1000, to: nowSec, aligned: true, chart: true, iv: chart,
         prev: aligned ? { from: prevOpen / 1000, to: open / 1000 - 1 } : undefined });
     }
     return rows;
@@ -187,7 +205,7 @@
   const deepFrom = (nowMs, chart = null) =>
     Math.min(backfillStart(nowMs), chart && intervalMs(chart) <= UNIT_MS.d ? candleOpen(nowMs, chart) : Infinity);
 
-  const api = { classify, parseSymbol, alignedStart, IdRanges, Aggregator, WINDOWS, windowRanges, backfillStart, deepFrom, parseInterval, candleOpen, intervalMs, MINUTE };
+  const api = { classify, parseSymbol, alignedStart, IdRanges, Aggregator, WINDOWS, windowRanges, backfillStart, deepFrom, parseInterval, candleOpen, candleClose, candleTimer, intervalMs, MINUTE };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TakerFlowCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

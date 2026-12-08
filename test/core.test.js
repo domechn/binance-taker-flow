@@ -141,6 +141,47 @@ test('candleOpen follows Binance kline rules (UTC; 3d, Monday weeks, months)', (
   assert.equal(o('1M', Date.UTC(2027, 0, 5)), '2027-01-01T00:00:00.000Z');
 });
 
+test('candleClose: next open, true month length, same boundaries as candleOpen', () => {
+  const c = (v, at) => new Date(C.candleClose(at, C.parseInterval(v))).toISOString();
+  const t = Date.UTC(2026, 11, 9, 14, 37, 42); // Wed
+  assert.equal(c('1m', t), '2026-12-09T14:38:00.000Z');
+  assert.equal(c('1m', Date.UTC(2026, 11, 9, 14, 38)), '2026-12-09T14:39:00.000Z'); // exactly on a boundary: next candle
+  assert.equal(c('1h', Date.UTC(2026, 11, 9, 23, 59, 59, 999)), '2026-12-10T00:00:00.000Z');
+  assert.equal(c('1d', t), '2026-12-10T00:00:00.000Z');
+  assert.equal(c('3d', t), '2026-12-10T00:00:00.000Z');
+  assert.equal(c('1w', t), '2026-12-14T00:00:00.000Z'); // next Monday
+  assert.equal(c('1w', Date.UTC(2026, 11, 13, 23, 59)), '2026-12-14T00:00:00.000Z'); // Sunday
+  assert.equal(c('1M', t), '2027-01-01T00:00:00.000Z'); // year rollover
+  assert.equal(c('1M', Date.UTC(2027, 1, 10)), '2027-03-01T00:00:00.000Z'); // 28-day February
+  assert.equal(c('1M', Date.UTC(2028, 1, 29, 12)), '2028-03-01T00:00:00.000Z'); // leap day
+  assert.equal(c('1M', Date.UTC(2026, 2, 29, 1, 30)), '2026-04-01T00:00:00.000Z'); // EU DST weekend: UTC has none
+  for (const v of ['1s', '1m', '5m', '1h', '4h', '1d', '3d', '1w', '1M']) // close of one candle = open of the next
+    for (const at of [t, Date.UTC(2027, 1, 28, 23, 59, 59)]) assert.equal(C.candleOpen(C.candleClose(at, C.parseInterval(v)), C.parseInterval(v)), C.candleClose(at, C.parseInterval(v)), v);
+});
+
+test('candleTimer: remaining text, progress, final-seconds warning', () => {
+  const tm = (v, at) => { const r = C.candleTimer(at, C.parseInterval(v)); return [r.text, r.pct, r.warn]; };
+  const m = Date.UTC(2026, 11, 9, 14, 37);
+  assert.deepEqual(tm('1m', m), ['1:00', 0, false]); // just opened
+  assert.deepEqual(tm('1m', m + 37000), ['0:23', 61.5, false]);
+  assert.deepEqual(tm('1m', m + 37400), ['0:23', 62.5, false]); // 0.4 s later: text same, bar in 0.5% steps
+  assert.deepEqual(tm('1m', m + 54999), ['0:06', 91.5, false]);
+  assert.deepEqual(tm('1m', m + 55000), ['0:05', 91.5, true]);
+  assert.deepEqual(tm('1m', m + 59999), ['0:01', 100, true]);
+  assert.deepEqual(tm('1m', m + 60000), ['1:00', 0, false]); // reset exactly at the boundary
+  assert.deepEqual(tm('15m', Date.UTC(2026, 11, 9, 14, 32, 26)), ['12:34', 16, false]);
+  assert.deepEqual(tm('1h', Date.UTC(2026, 11, 9, 23, 59, 56)), ['0:04', 100, true]);
+  assert.deepEqual(tm('4h', Date.UTC(2026, 11, 9, 12, 47, 30)), ['3h 12m', 20, false]);
+  assert.deepEqual(tm('4h', Date.UTC(2026, 11, 9, 15, 15)), ['45m', 81.5, false]); // long candle: no seconds yet
+  assert.deepEqual(tm('4h', Date.UTC(2026, 11, 9, 15, 58, 30)), ['1m', 99.5, false]);
+  assert.deepEqual(tm('4h', Date.UTC(2026, 11, 9, 15, 59)), ['1:00', 99.5, true]); // last minute: seconds, warning
+  assert.deepEqual(tm('2h', Date.UTC(2026, 11, 9, 15, 59, 54)), ['0:06', 100, false]); // < 4h: 5 s warning
+  assert.deepEqual(tm('1d', Date.UTC(2026, 11, 9, 0, 0, 1)), ['23h 59m', 0, false]);
+  assert.deepEqual(tm('1w', Date.UTC(2026, 11, 9, 14, 37)), ['4d 9h', 37.5, false]); // Wed -> Monday close
+  assert.deepEqual(tm('1M', Date.UTC(2027, 1, 14)), ['15d 0h', 46.5, false]); // February: 28 days
+  assert.deepEqual(tm('1M', Date.UTC(2027, 0, 31, 23, 59, 30)), ['0:30', 100, true]);
+});
+
 test('windowRanges rolling vs aligned', () => {
   const now = Date.UTC(2026, 11, 7, 14, 37, 42, 500), s = Math.floor(now / 1000);
   const roll = C.windowRanges(now, 'rolling');
@@ -162,7 +203,7 @@ test('windowRanges with the chart interval: extra aligned row, or highlight on a
   const four = C.windowRanges(now, 'aligned', C.parseInterval('4h'));
   assert.equal(four.length, 4);
   assert.deepEqual(four[3], { label: 'Chart 4h', from: Date.UTC(2026, 11, 7, 12) / 1000, to: s, aligned: true, chart: true,
-    prev: { from: Date.UTC(2026, 11, 7, 8) / 1000, to: Date.UTC(2026, 11, 7, 12) / 1000 - 1 } });
+    iv: C.parseInterval('4h'), prev: { from: Date.UTC(2026, 11, 7, 8) / 1000, to: Date.UTC(2026, 11, 7, 12) / 1000 - 1 } });
   const month = C.windowRanges(now, 'aligned', C.parseInterval('1M'))[3];
   assert.deepEqual(month.prev, { from: Date.UTC(2026, 10, 1) / 1000, to: Date.UTC(2026, 11, 1) / 1000 - 1 });
   const roll = C.windowRanges(now, 'rolling', C.parseInterval('1d'));

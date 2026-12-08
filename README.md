@@ -30,7 +30,9 @@ order. The one who came in is the *taker*. Takers show who is in a hurry.
 Each block covers one time window:
 
 - **1m / 15m / 1h (open candle)**: the candle that is forming right now, with the same start times as Binance's chart
-  (UTC). Below it, **last closed** shows the candle that just finished.
+  (UTC). Below it, **last closed** shows the candle that just finished. The header shows the time left until the
+  candle closes (`0:23`, `12:34`, `3h 12m`) and a thin bar fills up as the candle runs; it turns yellow in the last
+  5 seconds (last minute for 4h and longer candles). Rolling mode has no countdown.
 - **Chart 4h** (or 5m, 1D, ...): follows the interval you selected on the Binance chart. If you pick 1m, 15m or 1h,
   that block gets a yellow `· chart` marker instead of a duplicate. With the line chart ("Time") the row is hidden.
 - The **Candle / Rolling** button switches to rolling windows: simply "the last 1, 15 or 60 minutes" up to now.

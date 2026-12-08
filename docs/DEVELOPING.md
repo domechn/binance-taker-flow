@@ -91,6 +91,11 @@ volume" fields; `scripts/live-check.js` checks that against live data.
 - Chart interval: read from `localStorage.chart_spot` or `chart_futures` (`state.interval`, written by the Binance page), with the active
   toolbar button as fallback, polled every second. Kline boundaries follow Binance: epoch-aligned up to 1d, 3d
   candles offset by one day, weeks on Monday, months on the 1st (all UTC).
+- Candle countdown (Candle mode only): `candleTimer` in `core.js` gives the time left to `candleClose` (the next
+  candle's open; real month length for 1M) and the elapsed share rounded to 0.5%, on the exchange clock
+  (`Date.now()` + the offset the worker measures). The row html only has empty placeholders, so it stays unchanged
+  between number updates; the text, bar width and yellow class are patched in place only when they change. The render
+  timer is phase-locked to the exchange clock (every 250 ms, +5 ms), so the countdown flips within a few ms of a close.
 - Service worker sleep: an open WebSocket with traffic keeps the worker alive (Chrome 116+). If it is stopped anyway,
   the content script's port disconnects; it reconnects within 1 s and asks for a gap fill from its last id. On
   `pagehide` (bfcache) the port is closed and reopened on `pageshow`.

@@ -8,6 +8,7 @@
 
   let cur = null, agg = null, port = null, coverFrom = Infinity, st = null, clockOffset = 0, retry = null, chart = null;
   let shownHtml = '', shownSl = ''; // last DOM content: only touch the DOM when the numbers changed
+  let timers = []; // Candle mode: one per open-candle row { iv, w, t, b, text, pct, warn }, rebuilt with the rows
 
   // ---------- DOM (shadow root keeps page CSS out and ours in) ----------
   const host = document.createElement('div');
@@ -36,6 +37,9 @@
     .wh{display:flex;justify-content:space-between;gap:6px;font-weight:600;margin-bottom:2px}
     .wh>span:last-child{white-space:nowrap}
     .tag{color:#f0b90b;font-weight:400}
+    .cd{color:#848e9c;font-weight:400}.w.warn .cd{color:#f0b90b}
+    .pg{height:2px;background:#22272d;margin:-1px 0 2px}.pg>div{height:100%;width:0;background:#5e7a99}
+    .w.warn .pg>div{background:#f0b90b}
     .fill{color:#f0b90b;font-weight:400;font-size:10px}
     .px{display:flex;justify-content:space-between;gap:6px;white-space:nowrap;color:#b7bdc6}
     .px>span:first-child{overflow:hidden;text-overflow:ellipsis}
@@ -138,11 +142,14 @@
     renderStatus();
     if (ui.collapsed) return;
     const { base, quote } = cur;
-    const html = C.windowRanges(Date.now() + clockOffset, ui.mode, chart).map((w) => {
-      const o = agg.sum(w.from, w.to);
-      const name = `${w.label}${w.aligned ? ' (open candle)' : ''}${w.hl ? ' <span class="tag">· chart</span>' : ''}`;
+    const now = Date.now() + clockOffset, rows = C.windowRanges(now, ui.mode, chart);
+    // Countdown + progress only in Candle mode; filled in place by tick() so the html below stays the same each second.
+    const timed = rows.filter((w) => ui.mode === 'aligned' && w.aligned);
+    const html = rows.map((w) => {
+      const o = agg.sum(w.from, w.to), cd = timed.includes(w);
+      const name = `${w.label}${w.aligned ? ' (open candle)' : ''}${cd ? ' <span class="cd"></span>' : ''}${w.hl ? ' <span class="tag">· chart</span>' : ''}`;
       let s = `<div class="w${w.hl ? ' hl' : ''}${w.chart ? ' chart' : ''}"><div class="wh"><span>${name}${coverage(w, false)}</span>
-        <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${prices(o, w, false)}${bar(o)}
+        <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${cd ? '<div class="pg"><div></div></div>' : ''}${prices(o, w, false)}${bar(o)}
         <table><tr><td></td><th class="g">Buy</th><th class="r">Sell</th><th>Δ</th></tr>
         <tr><td>${base}</td><td class="g">${fq.format(o.buyQty)}</td><td class="r">${fq.format(o.sellQty)}</td><td class="${sc(o.deltaQty)}">${fd(fq, o.deltaQty)}</td></tr>
         <tr><td>${quote}</td><td class="g">${fv.format(o.buyQuote)}</td><td class="r">${fv.format(o.sellQuote)}</td><td class="${sc(o.deltaQuote)}">${fd(fv, o.deltaQuote)}</td></tr>
@@ -156,7 +163,20 @@
       }
       return s + '</div>';
     }).join('');
-    if (html !== shownHtml) bd.innerHTML = shownHtml = html;
+    if (html !== shownHtml) {
+      bd.innerHTML = shownHtml = html;
+      const t = bd.querySelectorAll('.cd'), b = bd.querySelectorAll('.pg>div');
+      timers = timed.map((w, i) => ({ iv: w.iv, w: t[i].closest('.w'), t: t[i], b: b[i], text: '', pct: -1, warn: false }));
+    }
+    tick(now);
+  }
+  function tick(now) {
+    for (const r of timers) {
+      const c = C.candleTimer(now, r.iv);
+      if (c.text !== r.text) r.t.textContent = r.text = c.text;
+      if (c.pct !== r.pct) r.b.style.width = (r.pct = c.pct) + '%';
+      if (c.warn !== r.warn) r.w.classList.toggle('warn', (r.warn = c.warn));
+    }
   }
 
   // ---------- chart interval (Binance keeps the selected one in localStorage; the toolbar as fallback) ----------
@@ -228,7 +248,7 @@
     cur = sym; agg = new C.Aggregator(); coverFrom = Infinity; st = null; clockOffset = 0;
     titleEl.textContent = `${sym.title} · taker flow`; // e.g. "BTC/USDT spot", "BTCUSDT perp": spot and futures flows differ
     titleEl.title = sym.market === 'usdm' ? `Binance USD-M futures ${sym.symbol.toUpperCase()}: futures trades only, not spot` : `Binance spot ${sym.base}/${sym.quote}: spot trades only, not futures`;
-    bd.innerHTML = shownHtml = '';
+    bd.innerHTML = shownHtml = ''; timers = [];
     chart = readChart();
     document.documentElement.appendChild(host);
     applyUi();
@@ -237,7 +257,7 @@
   }
 
   let ticker = null, watcher = null;
-  function shutdown() { clearInterval(ticker); clearInterval(watcher); stop(); }
+  function shutdown() { clearTimeout(ticker); clearInterval(watcher); stop(); }
 
   function checkUrl() {
     const sym = C.parseSymbol(location.pathname);
@@ -259,6 +279,8 @@
     applyUi();
   }).catch(() => {}).finally(() => {
     watcher = setInterval(() => { checkUrl(); if (cur) checkChart(); }, 1000); // SPA navigation + chart interval changes
-    ticker = setInterval(render, 250); // <= 4 recomputes per second
+    // <= 4 recomputes per second, phase-locked to the exchange clock so the countdown flips right at a candle close
+    const loop = () => { render(); ticker = setTimeout(loop, 255 - ((Date.now() + clockOffset) % 250)); };
+    loop();
   });
 })();
