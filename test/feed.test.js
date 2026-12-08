@@ -233,3 +233,50 @@ test('REST network errors show in the status', async () => {
   await until(() => r.statuses.some((s) => /rest (api\.binance\.com|data-api\.binance\.vision) network error/.test(s.err)));
   r.feed.close();
 });
+
+test('USD-M futures: races only the fstream /market/ paths, REST goes to fapi, delivery symbols keep the suffix', async () => {
+  assert.deepEqual(F.FUTURES_WS_HOSTS.map(([, u]) => u('btcusdt')), [
+    'wss://fstream.binance.com/market/ws/btcusdt@aggTrade', 'wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade']);
+  assert.ok(!F.FUTURES_WS_HOSTS.some(([, u]) => /\/ws\/|stream\.binance\.com:|binance\.vision/.test(u('x').replace('/market/ws/', ''))), 'no legacy or spot hosts');
+  assert.deepEqual(F.hostOrder('fstream combined', F.MARKETS.usdm).map(([l]) => l), ['fstream combined', 'fstream']);
+  assert.deepEqual(F.hostOrder('vision', F.MARKETS.usdm).map(([l]) => l), ['fstream', 'fstream combined'], 'a spot host name changes nothing');
+  const ex = exchange(30), ws = fakeWS(() => 'hang');
+  const r = run(ex, ws, { market: 'usdm', symbol: 'btcusdt_261225' });
+  await until(() => ws.all.length >= 2 && r.cover() !== null);
+  r.feed.close();
+  assert.deepEqual(ws.all.slice(0, 2).map((s) => s.url), F.FUTURES_WS_HOSTS.map(([, u]) => u('btcusdt_261225')));
+  assert.equal(ex.calls[0], 'https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT_261225&limit=1000');
+  assert.ok(ex.calls.every((u) => u.startsWith('https://fapi.binance.com/fapi/v1/aggTrades?')), ex.calls.join('\n'));
+  assert.equal(r.agg.lastId, 30);
+  assert.throws(() => F.createFeed({ market: 'coinm', symbol: 'btcusd_perp', onTrades() {} }), /bad market/);
+  assert.throws(() => F.createFeed({ market: 'toString', symbol: 'btcusdt', onTrades() {} }), /bad market/);
+});
+
+test('USD-M futures: REST polling fallback (slower default poll), opening fstream stops it', async () => {
+  assert.ok(F.MARKETS.usdm.poll >= 2 * F.MARKETS.spot.poll && F.MARKETS.usdm.weightCap <= 1200);
+  const ex = exchange(100);
+  let allowOpen = false;
+  const ws = fakeWS(() => (allowOpen ? 'open' : 'hang'));
+  const r = run(ex, ws, { market: 'usdm', timing: { ...FAST, restAfter: 30 } });
+  await until(() => r.mode() === 'rest');
+  ex.add(10);
+  await until(() => r.agg.lastId === 110);
+  allowOpen = true;
+  await until(() => r.mode() === 'ws');
+  assert.match(r.status().ws, /^live \(fstream( combined)?\)$/);
+  r.feed.close();
+});
+
+test('rate-limit gates are per market: a futures 429 does not pause spot', async () => {
+  const fetch = async (url) => (url.includes('fapi')
+    ? { status: 429, ok: false, headers: { get: (h) => (h === 'retry-after' ? '1' : null) } }
+    : { status: 200, ok: true, headers: { get: () => null }, json: async () => [] });
+  const ctl = new AbortController();
+  const fut = F.getJSON('/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1', ctl.signal, () => {}, fetch, 500, F.MARKETS.usdm).catch(() => {});
+  await until(() => F.MARKETS.usdm.gate.pauseUntil > Date.now());
+  const t = Date.now();
+  assert.deepEqual(await F.getJSON('/api/v3/aggTrades?symbol=BTCUSDT&limit=1', ctl.signal, () => {}, fetch, 500), []);
+  assert.ok(Date.now() - t < 200);
+  ctl.abort(); F.MARKETS.usdm.gate.pauseUntil = 0;
+  await fut;
+});

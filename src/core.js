@@ -8,12 +8,22 @@
   // aggTrade `m` = buyer is maker -> the aggressor (taker) sold.
   const classify = (m) => (m ? 'sell' : 'buy');
 
-  // "/en/trade/BTC_USDT" or "/trade/BTC_USDT" -> { base, quote, symbol: "btcusdt" }
+  // USD-M futures quote assets (from fapi exchangeInfo); a futures URL has no separator, so the quote is matched at the end.
+  const FUTURES_QUOTES = 'USDT|USDC|USD1|BTC|U';
+  // Spot "/en/trade/BTC_USDT" -> { market: 'spot', base, quote, symbol: "btcusdt", key, title }
+  // USD-M futures "/en/futures/BTCUSDT" (perpetual) or "/futures/BTCUSDT_261225" (quarterly) -> market 'usdm'.
+  // key separates spot and futures data for the same symbol.
   function parseSymbol(pathname) {
-    const r = /^\/(?:[A-Za-z-]+\/)?trade\/([A-Za-z0-9]+)_([A-Za-z0-9]+)\/?$/.exec(pathname || '');
+    const p = pathname || '';
+    let r = /^\/(?:[A-Za-z-]+\/)?trade\/([A-Za-z0-9]+)_([A-Za-z0-9]+)\/?$/.exec(p);
+    if (r) {
+      const base = r[1].toUpperCase(), quote = r[2].toUpperCase(), symbol = (base + quote).toLowerCase();
+      return { market: 'spot', base, quote, symbol, key: 'spot:' + symbol, title: `${base}/${quote} spot` };
+    }
+    r = new RegExp(`^/(?:[A-Za-z-]+/)?futures/([A-Za-z0-9]+?)(${FUTURES_QUOTES})(?:_(\\d{6}))?/?$`, 'i').exec(p);
     if (!r) return null;
-    const base = r[1].toUpperCase(), quote = r[2].toUpperCase();
-    return { base, quote, symbol: (base + quote).toLowerCase() };
+    const base = r[1].toUpperCase(), quote = r[2].toUpperCase(), name = base + quote + (r[3] ? '_' + r[3] : '');
+    return { market: 'usdm', base, quote, symbol: name.toLowerCase(), key: 'usdm:' + name.toLowerCase(), title: r[3] ? `${name} futures` : `${name} perp` };
   }
 
   // UTC-aligned candle open time, same as Binance klines (epoch-aligned for 1m/15m/1h).

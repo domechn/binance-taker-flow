@@ -8,12 +8,31 @@ test('classify: m=true (buyer is maker) is a taker SELL', () => {
 });
 
 test('parseSymbol', () => {
-  assert.deepEqual(C.parseSymbol('/en/trade/BTC_USDT'), { base: 'BTC', quote: 'USDT', symbol: 'btcusdt' });
-  assert.deepEqual(C.parseSymbol('/zh-CN/trade/eth_btc/'), { base: 'ETH', quote: 'BTC', symbol: 'ethbtc' });
+  assert.deepEqual(C.parseSymbol('/en/trade/BTC_USDT'), { market: 'spot', base: 'BTC', quote: 'USDT', symbol: 'btcusdt', key: 'spot:btcusdt', title: 'BTC/USDT spot' });
+  assert.deepEqual(C.parseSymbol('/zh-CN/trade/eth_btc/'), { market: 'spot', base: 'ETH', quote: 'BTC', symbol: 'ethbtc', key: 'spot:ethbtc', title: 'ETH/BTC spot' });
   assert.equal(C.parseSymbol('/trade/1000SATS_FDUSD').symbol, '1000satsfdusd');
-  assert.equal(C.parseSymbol('/en/futures/BTCUSDT'), null);
   assert.equal(C.parseSymbol('/en/markets'), null);
   assert.equal(C.parseSymbol('/en/trade/BTC_USDT<x>'), null);
+  assert.equal(C.parseSymbol(''), null);
+});
+
+test('parseSymbol: USD-M futures, separate key from spot', () => {
+  assert.deepEqual(C.parseSymbol('/en/futures/BTCUSDT'), { market: 'usdm', base: 'BTC', quote: 'USDT', symbol: 'btcusdt', key: 'usdm:btcusdt', title: 'BTCUSDT perp' });
+  assert.notEqual(C.parseSymbol('/en/futures/BTCUSDT').key, C.parseSymbol('/en/trade/BTC_USDT').key);
+  assert.deepEqual(C.parseSymbol('/futures/ethusdt/'), { market: 'usdm', base: 'ETH', quote: 'USDT', symbol: 'ethusdt', key: 'usdm:ethusdt', title: 'ETHUSDT perp' });
+  const q = C.parseSymbol('/zh-CN/futures/BTCUSDT_261225');
+  assert.deepEqual([q.base, q.quote, q.symbol, q.title], ['BTC', 'USDT', 'btcusdt_261225', 'BTCUSDT_261225 futures']);
+  const quotes = (p) => { const s = C.parseSymbol(p); return s && `${s.base}/${s.quote}`; };
+  assert.equal(quotes('/en/futures/BTCUSDC'), 'BTC/USDC');
+  assert.equal(quotes('/en/futures/ETHBTC'), 'ETH/BTC');
+  assert.equal(quotes('/en/futures/BTCUSD1'), 'BTC/USD1');
+  assert.equal(quotes('/en/futures/BTCU'), 'BTC/U');
+  assert.equal(quotes('/en/futures/1000PEPEUSDT'), '1000PEPE/USDT');
+  assert.equal(quotes('/en/futures/USDCUSDT'), 'USDC/USDT');
+  for (const bad of ['/en/futures', '/en/futures/', '/en/futures/home', '/en/futures/funding-history', '/en/futures/USDT',
+    '/en/futures/BTCUSDT/x', '/en/futures/BTCUSDT_PERP', '/en/futures/BTCUSDT_2612', '/en/delivery/BTCUSD_PERP', '/en/futures/BTC_USDT']) {
+    assert.equal(C.parseSymbol(bad), null, bad);
+  }
 });
 
 test('alignedStart matches Binance UTC kline opens', () => {

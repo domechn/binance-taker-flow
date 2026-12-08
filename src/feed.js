@@ -14,9 +14,22 @@
     ['9443', (s) => `wss://stream.binance.com:9443/ws/${s}@aggTrade`],
   ];
   const LATE_HOST = '9443'; // never moved to the front, even if it was the last one that worked
-  // Host order with the last working host first (unless it is the late fallback).
-  const hostOrder = (prefer) => (prefer === LATE_HOST ? [...WS_HOSTS] : [...WS_HOSTS].sort((a, b) => (b[0] === prefer) - (a[0] === prefer)));
   const REST_HOSTS = ['https://api.binance.com', 'https://data-api.binance.vision'];
+  // USD-M futures: only the /market/ paths carry aggTrade. The legacy fstream /ws/ path still opens (and answers
+  // LIST_SUBSCRIPTIONS) but sends no trades, so it must never win the race. fstream1, fstream-mm and :9443 do not
+  // open and fapi1-3 redirect to the website (checked from an AWS Tokyo host), so there is no alternative host.
+  const FUTURES_WS_HOSTS = [
+    ['fstream', (s) => `wss://fstream.binance.com/market/ws/${s}@aggTrade`],
+    ['fstream combined', (s) => `wss://fstream.binance.com/market/stream?streams=${s}@aggTrade`],
+  ];
+  // Per market: WS hosts, REST hosts + aggTrades path, weight budget, poll interval, and its own rate-limit state
+  // (spot and futures have separate per-IP limits). Futures aggTrades costs 20 of 2400 weight/min, so it polls slower.
+  const MARKETS = {
+    spot: { ws: WS_HOSTS, late: LATE_HOST, rest: REST_HOSTS, path: '/api/v3/aggTrades', weightCap: 3000, poll: 1000, gate: { pauseUntil: 0, restIdx: 0 } },
+    usdm: { ws: FUTURES_WS_HOSTS, late: null, rest: ['https://fapi.binance.com'], path: '/fapi/v1/aggTrades', weightCap: 1200, poll: 2000, gate: { pauseUntil: 0, restIdx: 0 } },
+  };
+  // Host order with the last working host first (unless it is the late fallback).
+  const hostOrder = (prefer, mk = MARKETS.spot) => (prefer === mk.late ? [...mk.ws] : [...mk.ws].sort((a, b) => (b[0] === prefer) - (a[0] === prefer)));
   const TIMING = {
     connectTimeout: 3000, // a WS attempt not open by then has failed
     stagger: 300, // Happy-Eyeballs: start the next host this long after the previous one...
@@ -25,7 +38,6 @@
     pingTimeout: 15000, // no reply to that: reconnect
     restAfter: 4000, // WS not live this long (or 2 failed rounds): start REST polling
     wsRetryWhilePolling: 60000,
-    poll: 1000,
     fetchTimeout: 15000,
     watch: 1000,
     gapSpan: 5 * 60000, // without deep backfill, a gap fill reaches back at most this far
@@ -37,17 +49,17 @@
   const hostName = (h) => h.replace('https://', '');
   const defaultFetch = (u, o) => fetch(u, o); // plain call: a detached fetch keeps the right `this`
 
-  let pauseUntil = 0; // shared rate-limit gate for every feed in this worker/process
-  let restIdx = 0; // last REST host that worked (sticky, so a blocked host costs one failure, not one per call)
-
   // report(msg) gets a short diagnostic per failed attempt; it retries network/geo/5xx errors forever with backoff.
-  async function getJSON(path, signal, report = noop, fetchFn = defaultFetch, fetchTimeout = TIMING.fetchTimeout) {
+  // mk.gate is shared by every feed of that market in this worker/process: pauseUntil (rate limit) and restIdx
+  // (last REST host that worked, sticky, so a blocked host costs one failure, not one per call).
+  async function getJSON(path, signal, report = noop, fetchFn = defaultFetch, fetchTimeout = TIMING.fetchTimeout, mk = MARKETS.spot) {
+    const g = mk.gate, hosts = mk.rest;
     for (let attempt = 0; ; attempt++) {
-      const wait = pauseUntil - Date.now();
+      const wait = g.pauseUntil - Date.now();
       if (wait > 0) await sleep(wait);
       if (signal.aborted) throw new Error('aborted');
-      const idx = (restIdx + attempt) % REST_HOSTS.length, host = REST_HOSTS[idx];
-      const backoff = () => sleep(Math.min(1000 * 2 ** Math.floor(attempt / REST_HOSTS.length), 30000));
+      const idx = (g.restIdx + attempt) % hosts.length, host = hosts[idx];
+      const backoff = () => sleep(Math.min(1000 * 2 ** Math.floor(attempt / hosts.length), 30000));
       let res;
       try {
         res = await fetchFn(host + path, { signal: AbortSignal.any([signal, AbortSignal.timeout(fetchTimeout)]) });
@@ -57,10 +69,10 @@
         await backoff();
         continue;
       }
-      // aggTrades costs weight 4; limit is 6000/min per IP. Stay well under it.
-      if (+res.headers.get('x-mbx-used-weight-1m') > 3000) pauseUntil = Math.max(pauseUntil, (Math.floor(Date.now() / 60000) + 1) * 60000);
+      // Spot aggTrades costs weight 4 of 6000/min per IP, futures 20 of 2400. Stay well under it.
+      if (+res.headers.get('x-mbx-used-weight-1m') > mk.weightCap) g.pauseUntil = Math.max(g.pauseUntil, (Math.floor(Date.now() / 60000) + 1) * 60000);
       if (res.status === 429 || res.status === 418) {
-        pauseUntil = Date.now() + (+res.headers.get('retry-after') || 60) * 1000;
+        g.pauseUntil = Date.now() + (+res.headers.get('retry-after') || 60) * 1000;
         report(`rest HTTP ${res.status} rate limited`);
         continue;
       }
@@ -71,20 +83,21 @@
       }
       if (res.status >= 400 && res.status < 500) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
       if (!res.ok) { report(`rest HTTP ${res.status} (${hostName(host)})`); await backoff(); continue; }
-      restIdx = idx;
+      g.restIdx = idx;
       return res.json();
     }
   }
 
   // Fetch ids [lowId, hi] newest-first by fromId pages, stopping once older than fromMs.
   // onProgress(oldestMs, lowestId) after each round: everything from lowestId up to hi has been delivered.
-  async function backfillDown({ S, hi, lowId, fromMs, onTrades, onProgress = noop, get, concurrency = 4 }) {
+  // P: aggTrades path with the symbol ("/api/v3/aggTrades?symbol=BTCUSDT").
+  async function backfillDown({ P, hi, lowId, fromMs, onTrades, onProgress = noop, get, concurrency = 4 }) {
     let oldest = Infinity;
     while (hi >= lowId && !(oldest < fromMs)) {
       const pages = [];
       for (let k = 0; k < concurrency && hi >= lowId; k++) {
         const lo = Math.max(lowId, hi - 999);
-        pages.push(get(`/api/v3/aggTrades?symbol=${S}&fromId=${lo}&limit=${hi - lo + 1}`));
+        pages.push(get(`${P}&fromId=${lo}&limit=${hi - lo + 1}`));
         hi = lo - 1;
       }
       for (const rows of await Promise.all(pages)) {
@@ -101,13 +114,16 @@
   // deepFrom: epoch ms to backfill history to (null = light mode: one REST request, then live only).
   // onCoverage(fromMs, reset): trades from fromMs on are complete (reset: forget older coverage, there is a hole).
   // onStatus({ ws, ok, mode, err, hist }): ws/hist are short texts for the user, ok = data is flowing.
+  // market: 'spot' or 'usdm' (USD-M futures); symbol is lowercase as in the stream name ("btcusdt", "btcusdt_261225").
   function createFeed({
-    symbol, knownId = null, deepFrom = null, preferHost = null, onTrades, onCoverage = noop, onStatus = noop, onHost = noop,
-    WS = root.WebSocket, fetch: fetchFn = defaultFetch, log = (...a) => console.log('[taker-flow]', ...a), timing = TIMING,
+    market = 'spot', symbol, knownId = null, deepFrom = null, preferHost = null, onTrades, onCoverage = noop, onStatus = noop, onHost = noop,
+    WS = root.WebSocket, fetch: fetchFn = defaultFetch, log = (...a) => console.log('[taker-flow]', ...a), timing = {},
   }) {
-    if (!/^[a-z0-9]{2,30}$/.test(symbol)) throw new Error('bad symbol ' + symbol);
-    const T = { ...TIMING, ...timing };
-    const S = symbol.toUpperCase();
+    const mk = Object.hasOwn(MARKETS, market) ? MARKETS[market] : null;
+    if (!mk) throw new Error('bad market ' + market);
+    if (!/^[a-z0-9_]{2,30}$/.test(symbol)) throw new Error('bad symbol ' + symbol);
+    const T = { ...TIMING, poll: mk.poll, ...timing };
+    const S = symbol.toUpperCase(), P = `${mk.path}?symbol=${S}`;
     const ctl = new AbortController();
     // topId: highest id such that everything from the first fill up to it has been delivered.
     let topId = knownId, chain = Promise.resolve(), closed = false;
@@ -118,7 +134,7 @@
     let deepTarget = deepFrom, deepLow = knownId == null ? null : knownId + 1, deepLowT = knownId == null ? Infinity : Date.now();
     let deepCtl = null, deepErr = '';
 
-    const getWith = (signal) => (path) => getJSON(path, signal, (m) => { if (m !== restErr) log(S, m); restErr = m; emit(); }, fetchFn, T.fetchTimeout)
+    const getWith = (signal) => (path) => getJSON(path, signal, (m) => { if (m !== restErr) log(S, m); restErr = m; emit(); }, fetchFn, T.fetchTimeout, mk)
       .then((r) => { if (restErr) { restErr = ''; emit(); } return r; });
     const get = getWith(ctl.signal);
 
@@ -150,7 +166,7 @@
 
     const fill = () => enqueue(async () => {
       if (topId == null) { // first fill: one request for the newest 1000 trades (covers the current minute on most pairs)
-        const rows = await get(`/api/v3/aggTrades?symbol=${S}&limit=1000`);
+        const rows = await get(`${P}&limit=1000`);
         if (!rows.length) return;
         onTrades(rows.map(toTuple));
         topId = rows[rows.length - 1].a;
@@ -161,10 +177,10 @@
         return;
       }
       // Gap after topId (WS reconnect, worker restart). Bounded: a long sleep leaves a hole, reported as a reset.
-      const latest = (await get(`/api/v3/aggTrades?symbol=${S}&limit=1`))[0];
+      const latest = (await get(`${P}&limit=1`))[0];
       if (!latest || latest.a <= topId) return;
       const fromMs = Math.min(Date.now() - T.gapSpan, deepTarget == null ? Infinity : deepTarget);
-      const r = await backfillDown({ S, hi: latest.a, lowId: topId + 1, fromMs, onTrades, get });
+      const r = await backfillDown({ P, hi: latest.a, lowId: topId + 1, fromMs, onTrades, get });
       if (r.low > topId + 1) { // gave up before reaching topId
         log(S, `gap too long, coverage restarts at ${new Date(r.oldest).toISOString()}`);
         onCoverage(r.oldest + 1, true);
@@ -182,7 +198,7 @@
       emit();
       try {
         await backfillDown({
-          S, hi: deepLow - 1, lowId: 0, fromMs: deepTarget, concurrency: 2, get: getWith(AbortSignal.any([ctl.signal, dc.signal])),
+          P, hi: deepLow - 1, lowId: 0, fromMs: deepTarget, concurrency: 2, get: getWith(AbortSignal.any([ctl.signal, dc.signal])),
           onTrades: (t) => { if (!dc.signal.aborted) onTrades(t); },
           onProgress: (oldest, low) => {
             if (dc.signal.aborted) return;
@@ -234,7 +250,7 @@
     // One round: start hosts staggered (last working host first), keep the first that opens, close the rest.
     function connect() {
       if (closed) return;
-      const order = hostOrder(lastHost);
+      const order = hostOrder(lastHost, mk);
       const tries = new Set();
       let next = 0, failed = 0, won = false, lastErr = '';
       const detail = () => {
@@ -295,7 +311,7 @@
         if (!polling || closed || gen !== pollGen) return;
         enqueue(async () => {
           if (!polling || topId == null) return false; // WS came back, or the first fill has not found the head yet
-          const rows = await get(`/api/v3/aggTrades?symbol=${S}&fromId=${topId + 1}&limit=1000`);
+          const rows = await get(`${P}&fromId=${topId + 1}&limit=1000`);
           if (rows.length) { onTrades(rows.map(toTuple)); topId = Math.max(topId, rows[rows.length - 1].a); }
           if (!pollOk) { pollOk = true; log(S, 'REST poll live'); }
           emit();
@@ -340,7 +356,7 @@
     };
   }
 
-  const api = { createFeed, getJSON, toTuple, WS_HOSTS, hostOrder, REST_HOSTS, TIMING };
+  const api = { createFeed, getJSON, toTuple, WS_HOSTS, FUTURES_WS_HOSTS, MARKETS, hostOrder, REST_HOSTS, TIMING };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TakerFlowFeed = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

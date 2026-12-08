@@ -158,7 +158,7 @@
   // ---------- chart interval (Binance keeps the selected one in localStorage; the toolbar as fallback) ----------
   function readChart() {
     try {
-      const v = JSON.parse(localStorage.getItem('chart_spot')).state.interval;
+      const v = JSON.parse(localStorage.getItem(cur && cur.market === 'usdm' ? 'chart_futures' : 'chart_spot')).state.interval;
       if (v != null) return C.parseInterval(v); // "time" (line chart) -> null: no chart row
     } catch { /* key missing or format changed */ }
     const btn = document.querySelector('div[id].typography-caption0.text-PrimaryText'); // active toolbar button, id = interval
@@ -204,7 +204,7 @@
       retry = setTimeout(connect, 1000); // service worker was stopped; resume from our last id
     });
     // Resume after our last id (the feed fills the gap, or reports a hole), or a fresh start.
-    p.postMessage({ type: 'start', symbol: cur.symbol, knownId: agg.lastId >= 0 ? agg.lastId : null, deepFrom: deepTarget() });
+    p.postMessage({ type: 'start', market: cur.market, symbol: cur.symbol, knownId: agg.lastId >= 0 ? agg.lastId : null, deepFrom: deepTarget() });
   }
   function disconnect() {
     clearTimeout(retry); retry = null;
@@ -221,7 +221,8 @@
   function start(sym) {
     stop();
     cur = sym; agg = new C.Aggregator(); coverFrom = Infinity; st = null; clockOffset = 0;
-    titleEl.textContent = `${sym.base}/${sym.quote} taker flow`;
+    titleEl.textContent = `${sym.title} · taker flow`; // e.g. "BTC/USDT spot", "BTCUSDT perp": spot and futures flows differ
+    titleEl.title = sym.market === 'usdm' ? `Binance USD-M futures ${sym.symbol.toUpperCase()}: futures trades only, not spot` : `Binance spot ${sym.base}/${sym.quote}: spot trades only, not futures`;
     bd.innerHTML = '';
     chart = readChart();
     document.documentElement.appendChild(host);
@@ -235,7 +236,7 @@
 
   function checkUrl() {
     const sym = C.parseSymbol(location.pathname);
-    if (sym && (!cur || sym.symbol !== cur.symbol)) start(sym);
+    if (sym && (!cur || sym.key !== cur.key)) start(sym); // key: spot BTCUSDT and futures BTCUSDT are different feeds
     else if (!sym && cur) stop();
   }
 

@@ -3,9 +3,12 @@
 // (Chrome 116+); if the worker is still killed, the content script reconnects with its last id.
 importScripts('core.js', 'feed.js');
 
-const HOST_KEY = 'takerFlowWsHost';
-let preferHost = null; // last WebSocket host that opened, tried first next time
-const hostLoaded = chrome.storage.local.get(HOST_KEY).then((r) => { preferHost = r[HOST_KEY] || null; }, () => {});
+// Last WebSocket host that opened, per market, tried first next time. Spot keeps the pre-1.4 key.
+const HOST_KEY = { spot: 'takerFlowWsHost', usdm: 'takerFlowWsHost:usdm' };
+const preferHost = {};
+const hostLoaded = chrome.storage.local.get(Object.values(HOST_KEY)).then((r) => {
+  for (const [m, k] of Object.entries(HOST_KEY)) preferHost[m] = r[k] || null;
+}, () => {});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'taker-flow') return;
@@ -13,13 +16,15 @@ chrome.runtime.onConnect.addListener((port) => {
   const post = (msg) => { try { port.postMessage(msg); } catch { if (feed) feed.close(); } };
   const start = (msg) => {
     if (feed) feed.close();
+    const market = msg.market == null ? 'spot' : String(msg.market); // content scripts before 1.4 send no market
     try {
       feed = TakerFlowFeed.createFeed({
+        market,
         symbol: String(msg.symbol),
         knownId: Number.isSafeInteger(msg.knownId) ? msg.knownId : null,
         deepFrom: Number.isFinite(msg.deepFrom) ? msg.deepFrom : null,
-        preferHost,
-        onHost: (h) => { if (h !== preferHost) { preferHost = h; chrome.storage.local.set({ [HOST_KEY]: h }).catch(() => {}); } },
+        preferHost: preferHost[market] || null,
+        onHost: (h) => { if (h !== preferHost[market]) { preferHost[market] = h; chrome.storage.local.set({ [HOST_KEY[market]]: h }).catch(() => {}); } },
         onTrades: (t, E) => post({ type: 'trades', t, E }),
         onCoverage: (from, reset) => post({ type: 'coverage', from, reset: !!reset }),
         onStatus: (s) => post({ type: 'status', s }),

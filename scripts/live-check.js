@@ -1,10 +1,13 @@
 // Live verification against Binance using the extension's own feed.js + core.js.
-// usage: node scripts/live-check.js [symbol=btcusdt] [seconds=30] [--block-ws]
+// usage: node scripts/live-check.js [symbol=btcusdt] [seconds=30] [--block-ws] [--futures]
 // --block-ws: every WebSocket hangs (never opens), so the numbers must come from the REST poll fallback.
+// --futures: USD-M futures (fstream / fapi) instead of spot. The deep backfill there is rate-limited to ~1200 weight/min,
+// so BTCUSDT needs several minutes before the closed 1h candle is complete (e.g. 420 s).
 const C = require('../src/core.js');
 const F = require('../src/feed.js');
 
 const blockWs = process.argv.includes('--block-ws');
+const market = process.argv.includes('--futures') ? 'usdm' : 'spot', mk = F.MARKETS[market];
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const symbol = (args[0] || 'btcusdt').toLowerCase();
 const seconds = +(args[1] || 30);
@@ -21,6 +24,7 @@ class LoggingWS extends WebSocket {
 class BlackHoleWS { constructor(url) { console.log('ws connect (black hole)', url); } close() {} }
 
 const feed = F.createFeed({
+  market,
   symbol,
   deepFrom: C.backfillStart(Date.now()), // the optional deep backfill, so the closed 1m/1h candles can be cross-checked
   WS: blockWs ? BlackHoleWS : LoggingWS,
@@ -48,19 +52,19 @@ function check(name, ok, detail) { console.log(`${ok ? 'PASS' : 'FAIL'} ${name} 
 
 async function crossCheck() {
   const ctl = new AbortController();
-  const get = (p) => F.getJSON(p, ctl.signal);
+  const get = (p) => F.getJSON(p, ctl.signal, undefined, undefined, undefined, mk);
   const now = Date.now();
   const m1 = C.windowRanges(now - 3000, 'aligned')[0].prev; // last 1m candle closed >= 3 s ago
   const h1 = C.windowRanges(now, 'aligned')[2].prev;
   const ours = agg.sum(m1.from, m1.to);
   const startMs = m1.from * 1000, endMs = m1.to * 1000 + 999;
-  console.log(`\nCross-check 1m candle ${new Date(startMs).toISOString()} (live trades in it: ${liveTimes.filter((t) => t >= startMs && t <= endMs).length})`);
+  console.log(`\nCross-check ${market} 1m candle ${new Date(startMs).toISOString()} (live trades in it: ${liveTimes.filter((t) => t >= startMs && t <= endMs).length})`);
   console.log('ours :', fmt(ours));
 
   // (a) independent REST aggTrades for exactly that minute
   let rows = [], from = null;
   for (;;) {
-    const page = await get(from == null ? `/api/v3/aggTrades?symbol=${S}&startTime=${startMs}&endTime=${endMs}&limit=1000` : `/api/v3/aggTrades?symbol=${S}&fromId=${from}&limit=1000`);
+    const page = await get(from == null ? `${mk.path}?symbol=${S}&startTime=${startMs}&endTime=${endMs}&limit=1000` : `${mk.path}?symbol=${S}&fromId=${from}&limit=1000`);
     const inRange = page.filter((t) => t.T <= endMs);
     rows = rows.concat(inRange);
     if (page.length < 1000 || inRange.length < page.length) break;
@@ -76,15 +80,21 @@ async function crossCheck() {
   check('1m vs REST aggTrades quote', close(ours.buyQuote, r.buyQuote) && close(ours.sellQuote, r.sellQuote), `${ours.buyQuote.toFixed(4)}/${ours.sellQuote.toFixed(4)} vs ${r.buyQuote.toFixed(4)}/${r.sellQuote.toFixed(4)}`);
   check('1m vs REST aggTrades counts', ours.buyCount === r.buyCount && ours.sellCount === r.sellCount, `${ours.buyCount}/${ours.sellCount} vs ${r.buyCount}/${r.sellCount} (${rows.length} aggTrades)`);
 
-  // (b) klines: Binance's own taker-buy volume per candle (independent of our m classification)
+  // (b) klines: Binance's own taker-buy volume per candle (independent of our m classification).
+  // Futures klines are not built from aggTrades alone: a few trades sit in the neighbouring candle and fills missing
+  // from aggTrades (liquidation / ADL) are counted, so per candle they differ by up to ~2%. Spot must match exactly.
+  const kTol = market === 'usdm' ? 0.03 : 1e-6;
+  const near = (a, b) => Math.abs(a - b) <= kTol * Math.max(1, Math.abs(b));
+  const diff = (a, b) => (market === 'usdm' ? `  (diff ${(((a - b) / b) * 100).toFixed(4)}%, tolerance ${kTol * 100}%)` : '');
   for (const [label, interval, w] of [['1m', '1m', m1], ['1h', '1h', h1]]) {
     const o = agg.sum(w.from, w.to);
-    const [k] = await get(`/api/v3/klines?symbol=${S}&interval=${interval}&startTime=${w.from * 1000}&limit=1`);
+    const [k] = await get(`${mk.path.replace('aggTrades', 'klines')}?symbol=${S}&interval=${interval}&startTime=${w.from * 1000}&limit=1`);
     const vol = +k[5], takerBuy = +k[9], takerBuyQuote = +k[10], n = k[8];
-    check(`${label} vs kline taker-buy base (V)`, close(o.buyQty, takerBuy), `${o.buyQty} vs ${takerBuy}`);
-    check(`${label} vs kline taker-sell base (v-V)`, close(o.sellQty, vol - takerBuy), `${o.sellQty} vs ${vol - takerBuy}`);
-    check(`${label} vs kline taker-buy quote (Q)`, close(o.buyQuote, takerBuyQuote), `${o.buyQuote} vs ${takerBuyQuote}`);
-    check(`${label} vs kline trade count (n)`, o.buyCount + o.sellCount === n, `${o.buyCount + o.sellCount} vs ${n}`);
+    check(`${label} vs kline taker-buy base (V)`, near(o.buyQty, takerBuy), `${o.buyQty} vs ${takerBuy}${diff(o.buyQty, takerBuy)}`);
+    check(`${label} vs kline taker-sell base (v-V)`, near(o.sellQty, vol - takerBuy), `${o.sellQty} vs ${vol - takerBuy}${diff(o.sellQty, vol - takerBuy)}`);
+    check(`${label} vs kline taker-buy quote (Q)`, near(o.buyQuote, takerBuyQuote), `${o.buyQuote} vs ${takerBuyQuote}${diff(o.buyQuote, takerBuyQuote)}`);
+    check(`${label} vs kline trade count (n)`, near(o.buyCount + o.sellCount, n), `${o.buyCount + o.sellCount} vs ${n}${diff(o.buyCount + o.sellCount, n)}`);
+    check(`${label} vs kline open / close price`, o.open === +k[1] && o.close === +k[4], `${o.open} / ${o.close} vs ${+k[1]} / ${+k[4]}`);
   }
 }
 
