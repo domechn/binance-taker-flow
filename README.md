@@ -116,6 +116,10 @@ candles match Binance's candle data exactly. On futures, the panel matches Binan
 Binance's futures candles also count liquidation trades and sometimes put a trade near the candle edge into the
 neighbouring candle, so a 1-minute candle can differ by a percent or two (over an hour, almost nothing).
 
+**Does it use much memory if I leave the tab open all day?**
+No. Memory stays flat: in a 6-hour test at 2000 trades per second it stayed at about 1.7 MB of script memory per tab
+plus a fixed 4.4 MB of trade buckets, and about 0.5 MB in the extension's background worker.
+
 ## Troubleshooting
 
 - **No panel at all.** Make sure the address is a spot trade page (`.../trade/XXX_YYY`) or a USD-M futures page
@@ -129,7 +133,7 @@ neighbouring candle, so a 1-minute candle can differ by a percent or two (over a
     turn the VPN/proxy off and on.
 - **All values are 0.** Very quiet pairs may have no trades for a while. Check that the order book on the page moves.
 - **Something else.** Open `chrome://extensions`, find **Binance Taker Flow**, click **service worker** and open the
-  **Console** tab. Every step is logged with the prefix `[taker-flow]`. Please include those lines when you open an
+  **Console** tab. Connections, failures and fallbacks are logged with the prefix `[taker-flow]`. Please include those lines when you open an
   issue.
 
 ## For developers

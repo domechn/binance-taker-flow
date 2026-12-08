@@ -269,8 +269,7 @@
         if (won || closed || !tries.has(me)) return;
         drop(me);
         try { me.ws.close(); } catch { /* ignore */ }
-        failed++; lastErr = `${me.label} ${why}`;
-        log(S, `ws ${lastErr}`);
+        failed++; lastErr = `${me.label} ${why}`; // logged once per round, not per host: the console keeps every line
         if (failed < order.length) { launch(); return detail(); }
         end();
         rounds++;
@@ -284,7 +283,6 @@
       function launch() {
         if (won || closed || next >= order.length) { if (next >= order.length) clearInterval(stagger); return; }
         const [label, url] = order[next++];
-        log(S, `ws ${label} connecting ${url(symbol)}`);
         const s = new WS(url(symbol));
         const me = { ws: s, label, live: false, synced: false, top: -1, lastMsg: 0, pingAt: 0, fail: noop };
         tries.add(me);

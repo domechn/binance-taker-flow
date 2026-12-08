@@ -7,6 +7,7 @@
   const ui = { x: null, y: 90, collapsed: false, mode: 'aligned', modeSet: false, deep: false };
 
   let cur = null, agg = null, port = null, coverFrom = Infinity, st = null, clockOffset = 0, retry = null, chart = null;
+  let shownHtml = '', shownSl = ''; // last DOM content: only touch the DOM when the numbers changed
 
   // ---------- DOM (shadow root keeps page CSS out and ours in) ----------
   const host = document.createElement('div');
@@ -121,18 +122,21 @@
 
   function renderStatus() {
     const ok = !!(st && st.ok);
-    stEl.textContent = !st ? 'connecting' : st.mode === 'ws' ? '● live' : st.mode === 'rest' ? '● live (REST)' : 'connecting';
+    const txt = !st ? 'connecting' : st.mode === 'ws' ? '● live' : st.mode === 'rest' ? '● live (REST)' : 'connecting';
+    if (stEl.textContent !== txt) stEl.textContent = txt; // same text would still swap the text node
     stEl.classList.toggle('bad', !ok || !!(st && st.err));
     const ws = st ? st.ws : 'starting…';
-    slEl.innerHTML = `WS: <span class="${ok ? '' : 'warn'}">${esc(ws)}</span> · history: ${esc(st ? st.hist : 'off')}` +
+    const sl = `WS: <span class="${ok ? '' : 'warn'}">${esc(ws)}</span> · history: ${esc(st ? st.hist : 'off')}` +
       (st && st.err ? ` · <span class="warn">${esc(st.err)}</span>` : '');
+    if (sl === shownSl) return;
+    slEl.innerHTML = shownSl = sl;
     slEl.title = slEl.textContent;
   }
 
   function render() {
-    if (!cur) return;
+    if (!cur || document.hidden) return; // hidden tab: keep aggregating, draw nothing
     renderStatus();
-    if (ui.collapsed || document.hidden) return;
+    if (ui.collapsed) return;
     const { base, quote } = cur;
     const html = C.windowRanges(Date.now() + clockOffset, ui.mode, chart).map((w) => {
       const o = agg.sum(w.from, w.to);
@@ -152,7 +156,7 @@
       }
       return s + '</div>';
     }).join('');
-    bd.innerHTML = html;
+    if (html !== shownHtml) bd.innerHTML = shownHtml = html;
   }
 
   // ---------- chart interval (Binance keeps the selected one in localStorage; the toolbar as fallback) ----------
@@ -189,10 +193,11 @@
     port = p;
     p.onMessage.addListener((m) => {
       if (p !== port) return;
-      if (m.type === 'trades') {
-        if (coverFrom === Infinity && m.t.length) coverFrom = (Math.floor(m.t[0][1] / 1000) + 1) * 1000; // first second we saw whole
-        for (const t of m.t) agg.add(t[0], t[1], t[2], t[3], t[4], t[5]);
-        if (m.E) clockOffset = m.E - Date.now();
+      if (m.type === 'trades') { // flat [id, timeMs, price, qty, buyerIsMaker, count, id, ...]: no array per trade
+        const t = m.t;
+        if (coverFrom === Infinity && t.length) coverFrom = (Math.floor(t[1] / 1000) + 1) * 1000; // first second we saw whole
+        for (let i = 0; i + 5 < t.length; i += 6) agg.add(t[i], t[i + 1], t[i + 2], t[i + 3], t[i + 4], t[i + 5]);
+        if (m.off != null) clockOffset = m.off;
       } else if (m.type === 'coverage') coverFrom = m.reset ? m.from : Math.min(coverFrom, m.from);
       else if (m.type === 'status') st = m.s;
     });
@@ -223,7 +228,7 @@
     cur = sym; agg = new C.Aggregator(); coverFrom = Infinity; st = null; clockOffset = 0;
     titleEl.textContent = `${sym.title} · taker flow`; // e.g. "BTC/USDT spot", "BTCUSDT perp": spot and futures flows differ
     titleEl.title = sym.market === 'usdm' ? `Binance USD-M futures ${sym.symbol.toUpperCase()}: futures trades only, not spot` : `Binance spot ${sym.base}/${sym.quote}: spot trades only, not futures`;
-    bd.innerHTML = '';
+    bd.innerHTML = shownHtml = '';
     chart = readChart();
     document.documentElement.appendChild(host);
     applyUi();

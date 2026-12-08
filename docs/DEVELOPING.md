@@ -83,8 +83,11 @@ volume" fields; `scripts/live-check.js` checks that against live data.
 - Storage: a fixed ring of 7260 per-second buckets (~2 h) plus 44700 per-minute buckets (~31 days, for 1W / 1M chart
   candles), about 4.5 MB per tab whatever the run time. Each bucket also keeps the price of its lowest and highest
   aggregate id, so a window's open / last price is right even though backfill pages arrive newest first. The open is
-  only exact when the window starts after the coverage start; the UI then drops the `≈`. The UI recomputes at most 4 times per second and skips hidden
-  tabs.
+  only exact when the window starts after the coverage start; the UI then drops the `≈`. The UI recomputes at most 4 times per second, writes
+  to the DOM only when the text changed, and does nothing in hidden tabs (trades are still counted).
+- Messaging: the service worker sends live trades to the tab as one flat array `[id, timeMs, price, qty, buyerIsMaker,
+  count, id, …]` every 100 ms (REST pages at once), not one message per trade; status / coverage messages flush it
+  first, so the order is kept. `off` carries the exchange clock offset measured at the last streamed trade.
 - Chart interval: read from `localStorage.chart_spot` or `chart_futures` (`state.interval`, written by the Binance page), with the active
   toolbar button as fallback, polled every second. Kline boundaries follow Binance: epoch-aligned up to 1d, 3d
   candles offset by one day, weeks on Monday, months on the 1st (all UTC).
@@ -99,9 +102,50 @@ timeout 120 node --test test/*.test.js            # unit tests (core logic; feed
 node scripts/live-check.js btcusdt 30             # live: WS for 30 s, cross-check vs REST aggTrades and klines
 node scripts/live-check.js btcusdt 150 --block-ws # same, every WebSocket hangs: numbers come from REST polling
 node scripts/live-check.js btcusdt 480 --futures  # USD-M futures (fstream / fapi); the 1h backfill takes minutes
+node scripts/memory-soak.js --synthetic --minutes=12   # memory soak, fake exchange: 2000 trades/s per tab, time x30
+node scripts/memory-soak.js --synthetic --block-ws     # same, WebSocket never opens: REST polling + host races
+node scripts/memory-soak.js --synthetic --rate=200 --pages=spot:1h --switch=600 --census  # 600 symbol/market/interval switches
+node scripts/memory-soak.js --minutes=25               # live binance.com, spot BTC_USDT on 1D + futures BTCUSDT on 1h
 node scripts/make-icons.js                        # regenerate icons/*.png
 ./build.sh                                        # tests + dist/binance-taker-flow-<version>.zip
 ```
+
+## Memory
+
+`scripts/memory-soak.js` loads the unpacked extension in Playwright Chromium (`npm i --no-save playwright`, or
+`NODE_PATH` to an existing install; `CHROME=` for the binary) and samples, through raw CDP, the JS heap of the service
+worker and of each tab before and after a forced GC (`HeapProfiler.collectGarbage`), ArrayBuffer backing stores,
+`Memory.getDOMCounters` (nodes, listeners) and per-renderer CPU. `--synthetic` replaces the binance.com document by an
+empty stub (so the tab heap is the content script) and the worker's `WebSocket` / `fetch` by a fake exchange whose trade
+times run `--speed` times faster than the clock, so 12 minutes cover 6 hours of candles. `--census` diffs heap
+snapshots by constructor. `performance.measureUserAgentSpecificMemory` is not available: binance.com is not
+cross-origin isolated.
+
+Measured December 2026, 1.4.0 vs 1.4.1, JS heap after GC (soak runs: two tabs, spot on 1D and futures on 1h; REST and
+switch runs: one tab):
+
+| Run | 1.4.0 | 1.4.1 |
+|---|---|---|
+| Synthetic, WebSocket, 12 min = 6 simulated h, 2000 trades/s per tab: worker | 0.50 → 0.51 MB | 0.52 → 0.54 MB |
+| same, each tab (stub page, so this is the content script) | 1.70 → 1.70 MB (after the first minute) | 1.71 → 1.71 MB |
+| same, tab heap before GC (allocation churn) | peaks ~20 MB | peaks ~7.7 MB |
+| same, renderer CPU: spot tab / worker / futures tab | 12.4 / 19.1 / 11.4 % | 3.7 / 1.0 / 2.7 % |
+| Synthetic, REST polling only, 8 min = 4 simulated h: worker | 0.55 → 0.59 MB | 0.56 → 0.59 MB |
+| 200 switches of symbol / market / chart interval: worker | +235 KB | +200 KB (mostly the first 50: V8 warm-up) |
+| same, tab | +148 KB (incl. stub favicon records, a harness bug fixed later) | +80 KB |
+| 600 switches, worker from switch 50 to 600 | | +120 KB: 84 KB V8 code, 30 KB console lines |
+| same, tab | | +50 KB: V8 code, layout-shift entries |
+| Live binance.com, 25 min, spot BTC_USDT 1D + futures BTCUSDT 1h: worker | | 0.48 → 0.49 MB |
+| same, tabs (Binance's own page included, so noisy) | | spot 70–77 MB, futures 54–58 MB, no trend; panel 262 nodes throughout |
+
+Listeners stayed at 20 on the stub tabs in every run, the fake exchange showed no WebSocket left open after host
+races or switches, and the live panel's last closed 1m matched the klines exactly on spot and futures.
+
+What is fixed in size: the second ring (7260 s) and minute ring (44700 min) are typed arrays allocated once per
+symbol (4.4 MB, outside the JS heap); dedupe keeps at most 512 id ranges; listeners, intervals and the panel DOM are
+created once. What still grows slowly and is capped by Chrome: V8 optimised code, the console buffer (1000
+messages; the worker now logs one line per connection instead of one per host attempt) and the page's layout-shift
+performance buffer (150 entries, the panel changes height when rows change).
 
 ## Limits
 

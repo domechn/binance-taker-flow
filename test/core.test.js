@@ -214,3 +214,35 @@ test('Aggregator: open / close price of a range by aggregate id, also out of ord
   b.add(2, 100_000, 60, 1, false); // reuses second slot 0
   assert.deepEqual([b.sum(100, 100).open, b.sum(100, 100).close], [60, 60]);
 });
+
+test('Aggregator: 6 simulated hours stay within fixed bounds; old buckets are evicted by age', () => {
+  const a = new C.Aggregator(), t0 = Date.UTC(2026, 11, 8, 0), H = 3600_000, end = t0 + 6 * H;
+  const bytes = () => [a.sec, a.min].reduce((n, r) => n + r.stamp.byteLength + r.fid.byteLength * 4 + r.v.reduce((m, x) => m + x.byteLength, 0), 0);
+  const before = bytes();
+  const want = { buyQty: 0, sellQty: 0, buyCount: 0, sellCount: 0 }, last1h = Math.floor(end / 1000) - 3599;
+  let id = 1e9, maxRanges = 0;
+  for (let t = t0; t < end; t += 50) { // 20 trades/s, 432k trades, mostly contiguous ids with an occasional gap
+    id += id % 997 === 0 ? 2 : 1;
+    const sell = id % 3 === 0, q = (id % 5) + 1;
+    assert.equal(a.add(id, t, 100, q, sell), true);
+    if (t >= last1h * 1000) { want[sell ? 'sellQty' : 'buyQty'] += q; want[sell ? 'sellCount' : 'buyCount']++; }
+    if (a.ids.r.length > maxRanges) maxRanges = a.ids.r.length;
+  }
+  assert.equal(bytes(), before); // typed arrays never grow
+  assert.ok(maxRanges <= a.ids.max, `dedupe ranges ${maxRanges} <= cap ${a.ids.max}`);
+  const nowSec = Math.floor(end / 1000);
+  const secLive = [...a.sec.stamp].filter((b) => b >= 0);
+  assert.ok(secLive.length <= a.sec.n && Math.min(...secLive) > nowSec - 1 - a.sec.n, 'second ring holds only the last ~2 h'); // last trade: nowSec - 1
+  assert.equal([...a.min.stamp].filter((b) => b >= 0).length, 6 * 60); // minute ring: 6 h of minutes, no more
+  const o = a.sum(last1h, nowSec);
+  for (const k of Object.keys(want)) assert.equal(o[k], want[k], k); // rolling 1h still exact after 6 h
+  // 1D chart candle (open at 00:00) reaches back into minute buckets: all 6 h are there
+  assert.equal(a.sum(t0 / 1000, nowSec).buyCount + a.sum(t0 / 1000, nowSec).sellCount, 6 * 3600 * 20);
+  // a second-ring slot from 3 h ago has been reused, so it no longer answers for its old second
+  assert.notEqual(a.sec.stamp[(nowSec - 3 * 3600) % a.sec.n], nowSec - 3 * 3600);
+  // trades older than the minute ring are rejected, not stored
+  const tiny = new C.Aggregator(60, 10);
+  for (let t = 0; t < 6 * H; t += 1000) tiny.add(t / 1000 + 1, t, 1, 1, false);
+  assert.equal(tiny.add(1e6, 6 * H - 11 * 60_000, 1, 1, false), false);
+  assert.equal(tiny.sum(0, 6 * 3600 - 1).buyCount, 10 * 60); // only the last 10 minutes survive
+});

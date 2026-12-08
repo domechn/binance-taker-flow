@@ -79,6 +79,13 @@
       }
       return i;
     }
+    // side: 0 buy, 1 sell (FIELDS: buy at even index, sell at odd)
+    put(i, side, id, price, qty, trades) {
+      const v = this.v;
+      v[side][i] += qty; v[2 + side][i] += price * qty; v[4 + side][i] += trades;
+      if (id < this.fid[i]) { this.fid[i] = id; this.fp[i] = price; }
+      if (id > this.lid[i]) { this.lid[i] = id; this.lp[i] = price; }
+    }
     addTo(o, fromB, toB) {
       for (let b = Math.max(fromB, toB - this.n + 1); b <= toB; b++) {
         const i = b % this.n;
@@ -103,13 +110,9 @@
       if (mi < 0) return false;
       if (!this.ids.add(id)) return false;
       if (id > this.lastId) this.lastId = id;
-      const si = this.sec.slot(s), side = buyerIsMaker ? 1 : 0; // FIELDS: buy at even index, sell at odd
-      for (const [r, i] of [[this.sec, si], [this.min, mi]]) {
-        if (i < 0) continue; // older than the 2 h second ring: minute ring only
-        r.v[side][i] += qty; r.v[2 + side][i] += price * qty; r.v[4 + side][i] += trades;
-        if (id < r.fid[i]) { r.fid[i] = id; r.fp[i] = price; }
-        if (id > r.lid[i]) { r.lid[i] = id; r.lp[i] = price; }
-      }
+      const si = this.sec.slot(s), side = buyerIsMaker ? 1 : 0; // no per-trade allocation: this runs for every trade
+      this.min.put(mi, side, id, price, qty, trades);
+      if (si >= 0) this.sec.put(si, side, id, price, qty, trades); // older than the 2 h second ring: minute ring only
       return true;
     }
     // Inclusive range of epoch seconds. Spans longer than the second ring use minute buckets for the old part
