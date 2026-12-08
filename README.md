@@ -21,6 +21,8 @@ order. The one who came in is the *taker*. Takers show who is in a hurry.
 - **Δ (delta)**: buy minus sell. A positive (green) delta means more was bought aggressively than sold.
   It is shown in the coin (e.g. BTC) and in the quote currency (e.g. USDT).
 - **trades**: how many trades each side started.
+- **avg**: the average price taker buyers paid and taker sellers got (volume-weighted); Δ is the gap in bps
+  (0.01%). Buyers' avg above sellers' avg (green) = buyers chasing the price up; below (red) = sellers pushing it down.
 - **open → last** and **% change**: the price of the first trade in the window and the latest price, with the change
   in percent (green up, red down). For a closed candle it is **open → close**, the same prices as Binance's candle.
   In Rolling mode the line says **first → last**: the first trade of the last 1, 15 or 60 minutes.

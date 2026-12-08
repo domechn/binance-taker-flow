@@ -58,7 +58,8 @@ Data comes from the public `<symbol>@aggTrade` stream. Each aggregate trade has 
 - `m = false`: the seller was the resting order, so the **taker bought**. Counted as **buy**.
 
 Quantity `q` is in the base asset, quote volume is `p × q`, buy % / sell % are by quote volume. Trade counts are
-individual trades (`l - f + 1`), the same as the kline `n` field. These match the kline "taker buy base/quote asset
+individual trades (`l - f + 1`), the same as the kline `n` field. The **avg** row is each side's VWAP (quote volume / base qty, from the
+same bucket sums, `—` for a side with no volume) and the spread `(buy avg − sell avg) / sell avg × 10⁴` in bps. These match the kline "taker buy base/quote asset
 volume" fields; `scripts/live-check.js` checks that against live data.
 
 ## How it works

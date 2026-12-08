@@ -134,6 +134,10 @@
       o.buyPct = tot > 0 ? (o.buyQuote / tot) * 100 : 50;
       o.sellPct = tot > 0 ? 100 - o.buyPct : 50;
       o.change = o.open ? ((o.close - o.open) / o.open) * 100 : null;
+      // Taker VWAP per side (null when that side has no volume) and buy avg vs sell avg in basis points.
+      o.buyAvg = o.buyQty > 0 ? o.buyQuote / o.buyQty : null;
+      o.sellAvg = o.sellQty > 0 ? o.sellQuote / o.sellQty : null;
+      o.spreadBps = o.buyAvg != null && o.sellAvg != null ? ((o.buyAvg - o.sellAvg) / o.sellAvg) * 1e4 : null;
       return o;
     }
   }

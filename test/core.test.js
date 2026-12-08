@@ -80,6 +80,26 @@ test('Aggregator buckets per second, classifies, dedupes', () => {
   assert.equal(a.lastId, 3);
   const empty = a.sum(0, 10);
   assert.equal(empty.buyPct, 50);
+  assert.deepEqual([empty.buyAvg, empty.sellAvg, empty.spreadBps], [null, null, null]);
+});
+
+test('Aggregator taker VWAP per side and spread in bps, zero-qty side is null', () => {
+  const a = new C.Aggregator();
+  const s0 = Date.UTC(2026, 0, 1) / 1000;
+  a.add(1, s0 * 1000, 100, 1, false); // buy 1 @100
+  a.add(2, s0 * 1000 + 10, 102, 3, false); // buy 3 @102 -> buy VWAP 406 / 4 = 101.5
+  let o = a.sum(s0, s0 + 59);
+  assert.equal(o.buyAvg, 101.5);
+  assert.deepEqual([o.sellAvg, o.spreadBps], [null, null]); // no sells yet
+  a.add(3, s0 * 1000 + 20_000, 100, 2, true); // sell 2 @100, 20 s later
+  o = a.sum(s0, s0 + 59);
+  assert.equal(o.sellAvg, 100);
+  assert.ok(Math.abs(o.spreadBps - 150) < 1e-9); // (101.5 - 100) / 100 * 1e4
+  const sellsOnly = a.sum(s0 + 20, s0 + 59);
+  assert.deepEqual([sellsOnly.buyAvg, sellsOnly.sellAvg], [null, 100]);
+  a.add(4, s0 * 1000 + 30_000, 98, 2, false); // buyers below sellers -> negative spread
+  o = a.sum(s0 + 20, s0 + 59);
+  assert.ok(Math.abs(o.spreadBps - -200) < 1e-9);
 });
 
 test('Aggregator rings: constant memory, stale slots ignored, too-old trades rejected', () => {

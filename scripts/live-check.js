@@ -78,6 +78,12 @@ async function crossCheck() {
   check('1m vs REST aggTrades buyQty', close(ours.buyQty, r.buyQty), `${ours.buyQty} vs ${r.buyQty}`);
   check('1m vs REST aggTrades sellQty', close(ours.sellQty, r.sellQty), `${ours.sellQty} vs ${r.sellQty}`);
   check('1m vs REST aggTrades quote', close(ours.buyQuote, r.buyQuote) && close(ours.sellQuote, r.sellQuote), `${ours.buyQuote.toFixed(4)}/${ours.sellQuote.toFixed(4)} vs ${r.buyQuote.toFixed(4)}/${r.sellQuote.toFixed(4)}`);
+  // Taker VWAP per side from the raw REST rows: sum(p*q) / sum(q), and the buy-vs-sell spread in bps.
+  const vw = (rs) => { let pq = 0, q = 0; for (const t of rs) { pq += +t.p * +t.q; q += +t.q; } return q > 0 ? pq / q : null; };
+  const rb = vw(rows.filter((t) => !t.m)), rs = vw(rows.filter((t) => t.m)), rBps = rb != null && rs != null ? ((rb - rs) / rs) * 1e4 : null;
+  const same = (a, b) => (a == null || b == null ? a === b : close(a, b));
+  check('1m vs REST aggTrades taker VWAP buy / sell', same(ours.buyAvg, rb) && same(ours.sellAvg, rs), `${ours.buyAvg} / ${ours.sellAvg} vs ${rb} / ${rs}`);
+  check('1m vs REST aggTrades VWAP spread (bps)', same(ours.spreadBps, rBps), `${ours.spreadBps} vs ${rBps}`);
   check('1m vs REST aggTrades counts', ours.buyCount === r.buyCount && ours.sellCount === r.sellCount, `${ours.buyCount}/${ours.sellCount} vs ${r.buyCount}/${r.sellCount} (${rows.length} aggTrades)`);
 
   // (b) klines: Binance's own taker-buy volume per candle (independent of our m classification).

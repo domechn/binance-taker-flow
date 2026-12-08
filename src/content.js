@@ -73,6 +73,7 @@
   const esc = (v) => String(v).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
   const hms = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
   const fpx = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 8 });
+  const fbps = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const pct = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(Math.abs(v) < 1 ? 3 : 2) + '%';
   // Start price -> end price and % change. The start is only the real first trade if we saw the whole window;
   // otherwise it is the first price since the page was opened (same rule as the "since" note).
@@ -82,6 +83,10 @@
     const lbl = approx ? `<i class="fill" title="Approximate: first price seen since ${hms(coverFrom)}, the real ${first} was before the page was opened">${first}≈</i>` : `<i>${first}</i>`;
     return `<div class="px"><span>${lbl} ${fpx.format(o.open)} → <i>${closed ? 'close' : 'last'}</i> ${fpx.format(o.close)}</span><span class="${sc(o.change)}">${pct(o.change)}</span></div>`;
   }
+  // Taker VWAP per side; Δ = buy avg vs sell avg in bps (green: buyers paid more than sellers got).
+  const avgRow = (o) => `<tr title="Average price paid by taker buyers / received by taker sellers; Δ: buy avg vs sell avg in bps"><td>avg</td>` +
+    `<td class="g">${o.buyAvg == null ? '—' : fpx.format(o.buyAvg)}</td><td class="r">${o.sellAvg == null ? '—' : fpx.format(o.sellAvg)}</td>` +
+    `<td class="${sc(o.spreadBps)}">${o.spreadBps == null ? '—' : fd(fbps, o.spreadBps) + ' bps'}</td></tr>`;
   const bar = (o) => `<div class="bar"><div class="b" style="width:${o.buyPct.toFixed(2)}%"></div><div class="s" style="width:${o.sellPct.toFixed(2)}%"></div></div>`;
   // Coverage label: numbers are complete only if we have every trade since the window opened.
   function coverage(w, closed) {
@@ -152,14 +157,14 @@
         <span><span class="g">${o.buyPct.toFixed(1)}%</span> / <span class="r">${o.sellPct.toFixed(1)}%</span></span></div>${cd ? '<div class="pg"><div></div></div>' : ''}${prices(o, w, false)}${bar(o)}
         <table><tr><td></td><th class="g">Buy</th><th class="r">Sell</th><th>Δ</th></tr>
         <tr><td>${base}</td><td class="g">${fq.format(o.buyQty)}</td><td class="r">${fq.format(o.sellQty)}</td><td class="${sc(o.deltaQty)}">${fd(fq, o.deltaQty)}</td></tr>
-        <tr><td>${quote}</td><td class="g">${fv.format(o.buyQuote)}</td><td class="r">${fv.format(o.sellQuote)}</td><td class="${sc(o.deltaQuote)}">${fd(fv, o.deltaQuote)}</td></tr>
+        <tr><td>${quote}</td><td class="g">${fv.format(o.buyQuote)}</td><td class="r">${fv.format(o.sellQuote)}</td><td class="${sc(o.deltaQuote)}">${fd(fv, o.deltaQuote)}</td></tr>${avgRow(o)}
         <tr><td>trades</td><td class="g">${o.buyCount}</td><td class="r">${o.sellCount}</td><td>${o.buyCount + o.sellCount}</td></tr></table>`;
       if (w.prev) {
         const p = agg.sum(w.prev.from, w.prev.to);
         s += `<div class="prev"><div class="wh"><span>last closed ${w.chart ? w.label.slice(6) : w.label}${coverage(w.prev, true)}</span>
           <span><span class="g">${p.buyPct.toFixed(1)}%</span> / <span class="r">${p.sellPct.toFixed(1)}%</span></span></div>${prices(p, { ...w.prev, aligned: true }, true)}${bar(p)}
           <table><tr><td>${base}</td><td class="g">${fq.format(p.buyQty)}</td><td class="r">${fq.format(p.sellQty)}</td><td class="${sc(p.deltaQty)}">${fd(fq, p.deltaQty)}</td></tr>
-          <tr><td>${quote}</td><td class="g">${fv.format(p.buyQuote)}</td><td class="r">${fv.format(p.sellQuote)}</td><td class="${sc(p.deltaQuote)}">${fd(fv, p.deltaQuote)}</td></tr></table></div>`;
+          <tr><td>${quote}</td><td class="g">${fv.format(p.buyQuote)}</td><td class="r">${fv.format(p.sellQuote)}</td><td class="${sc(p.deltaQuote)}">${fd(fv, p.deltaQuote)}</td></tr>${avgRow(p)}</table></div>`;
       }
       return s + '</div>';
     }).join('');
